@@ -1,0 +1,482 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Loader2,
+  MessageSquarePlus,
+  Mic,
+  MicOff,
+  Send,
+  Square,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import { Locale, TranslationBundle } from '../../i18n/translations';
+import { apiRequest, VoiceName } from '../../lib/api';
+import { useVoiceControls } from '../../lib/useVoiceControls';
+import { ContinuousVoiceBar } from './ContinuousVoiceBar';
+
+interface ConversationSummary {
+  id: string;
+  title: string;
+  created_at: string;
+}
+
+interface ChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+  provider?: string;
+  model?: string;
+  created_at?: string;
+}
+
+interface ChatViewProps {
+  token: string;
+  locale: Locale;
+  t: TranslationBundle['chat'];
+  voiceT: TranslationBundle['voice'];
+}
+
+export const ChatView: React.FC<ChatViewProps> = ({ token, locale, t, voiceT }) => {
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [provider, setProvider] = useState<'gemini' | 'openai' | 'anthropic' | 'ollama'>('gemini');
+  const [model, setModel] = useState('');
+  const [prompt, setPrompt] = useState('');
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const voice = useVoiceControls({ token, locale });
+  const voiceRef = useRef(voice);
+  voiceRef.current = voice;
+  const autoSpeakRef = useRef(voice.autoSpeak);
+  autoSpeakRef.current = voice.autoSpeak;
+
+  const loadConversations = async () => {
+    try {
+      const list = await apiRequest<ConversationSummary[]>('/conversations', token);
+      setConversations(Array.isArray(list) ? list : []);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  useEffect(() => {
+    loadConversations();
+  }, [token]);
+
+  const selectConversation = async (id: string) => {
+    setError(null);
+    setActiveConversationId(id);
+    try {
+      const data = await apiRequest<{ messages?: ChatMessage[] }>(
+        `/conversations/${id}`,
+        token
+      );
+      setMessages(Array.isArray(data?.messages) ? data.messages : []);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const handleNewChat = () => {
+    setActiveConversationId(null);
+    setMessages([]);
+    setError(null);
+  };
+
+  const queuedVoiceMessagesRef = useRef<string[]>([]);
+
+  const sendPromptText = async (
+    rawText: string,
+    options: { fromVoice?: boolean } = {}
+  ) => {
+    const currentPrompt = rawText.trim();
+    if (!currentPrompt) {
+      voiceRef.current.notifyContinuousIdle();
+      return;
+    }
+    if (sending) {
+      if (options.fromVoice) {
+        queuedVoiceMessagesRef.current.push(currentPrompt);
+      } else {
+        voiceRef.current.notifyContinuousIdle();
+      }
+      return;
+    }
+    setError(null);
+    setSending(true);
+    voiceRef.current.notifyContinuousProcessing();
+
+    try {
+      const res = await apiRequest<{
+        conversationId: string;
+        provider: string;
+        model: string;
+        answer: string;
+      }>('/chat', token, {
+        method: 'POST',
+        body: JSON.stringify({
+          prompt: currentPrompt,
+          provider,
+          model: model.trim() || undefined,
+          conversationId: activeConversationId || undefined,
+        }),
+      });
+
+      const msgAudioId = `chat-${Date.now()}`;
+      setActiveConversationId(res.conversationId);
+      setMessages((prev) => [
+        ...prev,
+        { role: 'user', content: currentPrompt, provider: res.provider, model: res.model },
+        { role: 'assistant', content: res.answer, provider: res.provider, model: res.model },
+      ]);
+      setPrompt('');
+      loadConversations();
+
+      if (options.fromVoice) {
+        window.dispatchEvent(
+          new CustomEvent<{ text: string; messageId?: string }>('artix:reply', {
+            detail: { text: res.answer, messageId: msgAudioId },
+          })
+        );
+      } else if (autoSpeakRef.current) {
+        voiceRef.current.speakText(res.answer, msgAudioId);
+      } else {
+        voiceRef.current.notifyContinuousIdle();
+      }
+    } catch (err) {
+      setError((err as Error).message);
+      voiceRef.current.notifyContinuousIdle();
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const sendPromptTextRef = useRef(sendPromptText);
+  sendPromptTextRef.current = sendPromptText;
+
+  useEffect(() => {
+    if (!sending && queuedVoiceMessagesRef.current.length > 0) {
+      const next = queuedVoiceMessagesRef.current.shift();
+      if (next) {
+        void sendPromptTextRef.current(next, { fromVoice: true });
+      }
+    }
+  }, [sending]);
+
+  useEffect(() => {
+    let active = true;
+
+    function handleVoiceMessage(event: Event) {
+      const custom = event as CustomEvent<{ text?: string } | string>;
+      const raw =
+        typeof custom.detail === 'string' ? custom.detail : custom.detail?.text;
+      const message = raw?.trim();
+      if (!message || !active) return;
+      void sendPromptTextRef.current(message, { fromVoice: true });
+    }
+
+    window.addEventListener('artix:message', handleVoiceMessage);
+    return () => {
+      active = false;
+      window.removeEventListener('artix:message', handleVoiceMessage);
+    };
+  }, []);
+
+  const handleSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await sendPromptText(prompt);
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-white/10 pb-5">
+        <div>
+          <h1 className="font-display text-2xl font-bold text-[#E0E0E0]">{t.title}</h1>
+          <p className="text-sm text-[#B39DDB] mt-1">{t.subtitle}</p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <ContinuousVoiceBar
+            isActive={voice.isContinuousActive}
+            isPaused={voice.isContinuousPaused}
+            status={voice.continuousStatus}
+            micLevel={voice.micLevel}
+            interimTranscript={voice.interimTranscript}
+            onStart={() => {
+              void voice.startContinuous();
+            }}
+            onTogglePause={() => {
+              void voice.togglePauseContinuous();
+            }}
+            onStop={voice.stopContinuous}
+            t={voiceT}
+          />
+
+          <button
+            type="button"
+            onClick={() => {
+              if (voice.autoSpeak) {
+                voice.stopSpeaking();
+                voice.setAutoSpeak(false);
+              } else {
+                voice.setAutoSpeak(true);
+              }
+            }}
+            className={`inline-flex items-center gap-2 px-3.5 py-2 min-h-[40px] rounded-lg border text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              voice.autoSpeak
+                ? 'border-[#00B8D4] bg-[#00B8D4]/15 text-[#00B8D4]'
+                : 'border-white/15 bg-[#232327] text-[#E0E0E0]/75 hover:border-[#00B8D4]'
+            }`}
+          >
+            {voice.autoSpeak ? (
+              <Volume2 className="w-4 h-4" aria-hidden="true" />
+            ) : (
+              <VolumeX className="w-4 h-4" aria-hidden="true" />
+            )}
+            <span>{voice.autoSpeak ? voiceT.speakerOn : voiceT.speakerOff}</span>
+          </button>
+
+          <select
+            aria-label={voiceT.voiceLabel}
+            value={voice.voiceName}
+            onChange={(e) => voice.setVoiceName(e.target.value as VoiceName)}
+            className="px-3 py-2 min-h-[40px] rounded-lg border border-white/15 bg-[#232327] text-xs text-[#E0E0E0] focus:outline-none focus:border-[#00B8D4]"
+          >
+            <option value="Kore">Kore</option>
+            <option value="Puck">Puck</option>
+            <option value="Zephyr">Zephyr</option>
+            <option value="Fenrir">Fenrir</option>
+            <option value="Charon">Charon</option>
+          </select>
+
+          <button
+            type="button"
+            onClick={handleNewChat}
+            className="inline-flex items-center gap-2 px-4 py-2 min-h-[40px] rounded-lg border border-white/15 bg-[#232327] text-xs font-medium text-[#E0E0E0] hover:border-[#00B8D4] hover:text-[#00B8D4] transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <MessageSquarePlus className="w-4 h-4" aria-hidden="true" />
+            <span>{t.newChat}</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Conversation History */}
+        <div className="lg:col-span-4 bg-[#232327] border border-white/10 rounded-xl p-4">
+          <h2 className="text-xs font-medium text-[#B39DDB] mb-3">
+            {t.conversationsTitle}
+          </h2>
+          {!Array.isArray(conversations) || conversations.length === 0 ? (
+            <p className="text-xs text-[#E0E0E0]/60 py-4">{t.emptyConversations}</p>
+          ) : (
+            <ul className="space-y-1.5 max-h-[460px] overflow-y-auto">
+              {conversations.map((conv) => {
+                const active = conv.id === activeConversationId;
+                return (
+                  <li key={conv.id}>
+                    <button
+                      type="button"
+                      onClick={() => selectConversation(conv.id)}
+                      className={`w-full text-start px-3 py-2.5 rounded-lg text-xs transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-[#00B8D4]/15 text-[#00B8D4] border border-[#00B8D4]/30'
+                          : 'text-[#E0E0E0]/85 hover:bg-white/[0.04] border border-transparent'
+                      }`}
+                    >
+                      <div className="font-medium truncate">{conv.title}</div>
+                      <div className="font-mono-tabular text-[11px] text-[#E0E0E0]/50 mt-0.5">
+                        {new Date(conv.created_at).toLocaleDateString()}
+                      </div>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+
+        {/* Message Thread + Composer */}
+        <div className="lg:col-span-8 bg-[#232327] border border-white/10 rounded-xl p-5 flex flex-col gap-5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 border-b border-white/10 pb-4">
+            <div>
+              <label className="block text-xs text-[#B39DDB] mb-1.5">
+                {t.providerLabel}
+              </label>
+              <select
+                value={provider}
+                onChange={(e) =>
+                  setProvider(
+                    e.target.value as 'gemini' | 'openai' | 'anthropic' | 'ollama'
+                  )
+                }
+                className="w-full px-3 py-2 min-h-[40px] rounded-lg bg-[#1A1A1D] border border-white/15 text-sm text-[#E0E0E0] focus:outline-none focus:border-[#00B8D4]"
+              >
+                <option value="gemini">Gemini</option>
+                <option value="openai">OpenAI</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="ollama">Ollama</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs text-[#B39DDB] mb-1.5">
+                {t.modelLabel}
+              </label>
+              <input
+                type="text"
+                dir="ltr"
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+                placeholder={t.modelPlaceholder}
+                className="w-full px-3 py-2 min-h-[40px] rounded-lg bg-[#1A1A1D] border border-white/15 text-sm text-[#E0E0E0] placeholder:text-[#E0E0E0]/40 focus:outline-none focus:border-[#00B8D4]"
+              />
+            </div>
+          </div>
+
+          <div className="min-h-[260px] max-h-[420px] overflow-y-auto space-y-4 pe-1">
+            {messages.length === 0 ? (
+              <div className="h-[240px] flex items-center justify-center text-sm text-[#E0E0E0]/55 text-center px-6">
+                {t.emptyMessages}
+              </div>
+            ) : (
+              messages.map((msg, idx) => {
+                const msgAudioId = `chat-${idx}`;
+                return (
+                  <div
+                    key={idx}
+                    className={`rounded-lg p-4 border ${
+                      msg.role === 'user'
+                        ? 'bg-[#1A1A1D] border-white/10'
+                        : 'bg-[#1A1A1D]/60 border-[#00B8D4]/25'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#B39DDB] mb-2">
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold text-[#00B8D4]">
+                          {msg.role === 'user' ? t.youLabel : t.assistantLabel}
+                        </span>
+                        {msg.provider && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono-tabular">
+                              {msg.provider} / {msg.model}
+                            </span>
+                          </>
+                        )}
+                      </div>
+
+                      {msg.role === 'assistant' && (
+                        <button
+                          type="button"
+                          onClick={() => voice.speakText(msg.content, msgAudioId)}
+                          disabled={voice.synthesizingId === msgAudioId}
+                          className={`inline-flex items-center gap-1.5 text-xs transition-colors cursor-pointer ${
+                            voice.playingId === msgAudioId
+                              ? 'text-[#FF80AB]'
+                              : 'text-[#00B8D4] hover:text-[#E0E0E0]'
+                          }`}
+                        >
+                          {voice.synthesizingId === msgAudioId ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                              <span>{voiceT.generatingAudio}</span>
+                            </>
+                          ) : voice.playingId === msgAudioId ? (
+                            <>
+                              <Square className="w-3 h-3" aria-hidden="true" />
+                              <span>{voiceT.stopAudioBtn}</span>
+                            </>
+                          ) : (
+                            <>
+                              <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>{voiceT.listenBtn}</span>
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
+                    <div className="text-sm leading-relaxed text-[#E0E0E0] whitespace-pre-wrap break-words">
+                      {msg.content}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {(error || voice.voiceError) && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-[#8A003C] bg-[#8A003C]/20 p-3 text-xs text-[#FF80AB]"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{error || voice.voiceError}</span>
+            </div>
+          )}
+
+          <form onSubmit={handleSend} className="space-y-3 border-t border-white/10 pt-4">
+            <textarea
+              rows={3}
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+              placeholder={t.promptPlaceholder}
+              className="w-full px-3.5 py-2.5 rounded-lg bg-[#1A1A1D] border border-white/15 text-sm text-[#E0E0E0] placeholder:text-[#E0E0E0]/40 focus:outline-none focus:border-[#00B8D4] resize-y"
+            />
+            <div className="flex flex-wrap items-center justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={sending || voice.isTranscribing}
+                onClick={() => {
+                  if (voice.isRecording) {
+                    voice.stopRecording();
+                  } else {
+                    voice.startRecording((transcript) => {
+                      if (!prompt.trim()) {
+                        sendPromptText(transcript);
+                      } else {
+                        setPrompt((prev) => `${prev.trim()} ${transcript}`);
+                      }
+                    });
+                  }
+                }}
+                className={`inline-flex items-center gap-2 px-4 py-2.5 min-h-[42px] rounded-lg border text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                  voice.isRecording
+                    ? 'border-[#8A003C] bg-[#8A003C] text-white ring-2 ring-[#8A003C]/50'
+                    : 'border-white/15 bg-[#1A1A1D] text-[#E0E0E0] hover:border-[#00B8D4] hover:text-[#00B8D4]'
+                }`}
+              >
+                {voice.isTranscribing ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin text-[#00B8D4]" aria-hidden="true" />
+                    <span>{voiceT.transcribing}</span>
+                  </>
+                ) : voice.isRecording ? (
+                  <>
+                    <MicOff className="w-4 h-4" aria-hidden="true" />
+                    <span className="font-mono-tabular">
+                      {voiceT.micStop} ({voice.recordingSeconds}s)
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Mic className="w-4 h-4 text-[#00B8D4]" aria-hidden="true" />
+                    <span>{voiceT.micStart}</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="submit"
+                disabled={sending || !prompt.trim() || voice.isRecording || voice.isTranscribing}
+                className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[42px] rounded-lg bg-[#8A003C] text-white text-sm font-medium hover:bg-[#00B8D4] hover:text-[#1A1A1D] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Send className="w-4 h-4" aria-hidden="true" />
+                <span>{sending ? t.sendingBtn : t.sendBtn}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+};

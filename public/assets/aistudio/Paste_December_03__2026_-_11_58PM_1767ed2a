@@ -1,0 +1,765 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ARTEX AI — single-script application installer
+# Node.js 20+ required. Creates a runnable multi-tenant AI platform.
+# Run: bash artex-install.sh
+
+APP="artex-ai"
+mkdir -p "$APP"/{public,data,backups}
+cd "$APP"
+
+cat > package.json <<'JSON'
+{
+  "name": "artex-ai",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node --watch server.mjs",
+    "test": "node --test"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.39.0",
+    "@google/genai": "^1.0.0",
+    "bcryptjs": "^2.4.3",
+    "better-sqlite3": "^11.8.1",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "helmet": "^8.0.0",
+    "jsonwebtoken": "^9.0.2",
+    "openai": "^4.85.0",
+    "stripe": "^17.5.0",
+    "zod": "^3.24.2"
+  }
+}
+JSON
+
+cat > .env.example <<'ENV'
+NODE_ENV=production
+PORT=3000
+APP_URL=http://localhost:3000
+JWT_SECRET=replace-with-a-long-random-secret
+ENCRYPTION_KEY=replace-with-64-hex-characters
+DATABASE_PATH=./data/artex.sqlite
+CORS_ORIGINS=http://localhost:3000
+
+# Add only the providers you actually use.
+GEMINI_API_KEY=
+OPENAI_API_KEY=
+ANTHROPIC_API_KEY=
+OLLAMA_URL=http://127.0.0.1:11434
+
+# Optional billing
+STRIPE_SECRET_KEY=
+STRIPE_WEBHOOK_SECRET=
+STRIPE_PRICE_ID=
+ENV
+
+cat > server.mjs <<'JS'
+import "dotenv/config";
+import express from "express";
+import helmet from "helmet";
+import cors from "cors";
+import rateLimit from "express-rate-limit";
+import Database from "better-sqlite3";
+import bcrypt from "bcryptjs";
+import jwt from "jsonwebtoken";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import OpenAI from "openai";
+import Anthropic from "@anthropic-ai/sdk";
+import { GoogleGenAI } from "@google/genai";
+import Stripe from "stripe";
+import { z } from "zod";
+
+const required = ["JWT_SECRET", "ENCRYPTION_KEY"];
+for (const key of required) {
+  if (!process.env[key]) throw new Error(`Missing required environment variable: ${key}`);
+}
+if (!/^[a-fA-F0-9]{64}$/.test(process.env.ENCRYPTION_KEY)) {
+  throw new Error("ENCRYPTION_KEY must be exactly 64 hexadecimal characters.");
+}
+
+const app = express();
+const port = Number(process.env.PORT || 3000);
+const dbPath = path.resolve(process.env.DATABASE_PATH || "./data/artex.sqlite");
+fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+const db = new Database(dbPath);
+db.pragma("journal_mode = WAL");
+db.pragma("foreign_keys = ON");
+db.pragma("busy_timeout = 5000");
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS organizations (
+ id TEXT PRIMARY KEY, name TEXT NOT NULL, plan TEXT NOT NULL DEFAULT 'free',
+ created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS users (
+ id TEXT PRIMARY KEY, organization_id TEXT NOT NULL REFERENCES organizations(id),
+ email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'owner',
+ created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS conversations (
+ id TEXT PRIMARY KEY, organization_id TEXT NOT NULL REFERENCES organizations(id),
+ user_id TEXT NOT NULL REFERENCES users(id), title TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+ id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+ role TEXT NOT NULL, content TEXT NOT NULL, provider TEXT, model TEXT, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agents (
+ id TEXT PRIMARY KEY, organization_id TEXT NOT NULL REFERENCES organizations(id),
+ name TEXT NOT NULL, role TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+ enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tasks (
+ id TEXT PRIMARY KEY, organization_id TEXT NOT NULL REFERENCES organizations(id),
+ agent_id TEXT REFERENCES agents(id), title TEXT NOT NULL, description TEXT NOT NULL,
+ status TEXT NOT NULL DEFAULT 'queued', result TEXT, error TEXT,
+ created_by TEXT NOT NULL REFERENCES users(id), created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_events (
+ id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+ event TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memories (
+ id TEXT PRIMARY KEY, organization_id TEXT NOT NULL REFERENCES organizations(id),
+ user_id TEXT REFERENCES users(id), scope TEXT NOT NULL DEFAULT 'private',
+ content TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_search USING fts5(
+ memory_id UNINDEXED, organization_id UNINDEXED, content
+);
+CREATE TABLE IF NOT EXISTS workflows (
+ id TEXT PRIMARY KEY, organization_id TEXT NOT NULL REFERENCES organizations(id),
+ name TEXT NOT NULL, definition TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+ created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workflow_runs (
+ id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL REFERENCES workflows(id),
+ organization_id TEXT NOT NULL, status TEXT NOT NULL, result TEXT, error TEXT,
+ started_at TEXT NOT NULL, finished_at TEXT
+);
+CREATE TABLE IF NOT EXISTS api_keys (
+ id TEXT PRIMARY KEY, organization_id TEXT NOT NULL REFERENCES organizations(id),
+ name TEXT NOT NULL, key_hash TEXT NOT NULL, created_at TEXT NOT NULL, revoked_at TEXT
+);
+CREATE TABLE IF NOT EXISTS audit_events (
+ id TEXT PRIMARY KEY, organization_id TEXT, user_id TEXT, action TEXT NOT NULL,
+ details TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS usage (
+ id TEXT PRIMARY KEY, organization_id TEXT NOT NULL, user_id TEXT NOT NULL,
+ provider TEXT NOT NULL, model TEXT NOT NULL, input_chars INTEGER NOT NULL,
+ output_chars INTEGER NOT NULL, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_org ON tasks(organization_id, status);
+CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_memories_org ON memories(organization_id, created_at);
+`);
+
+const now = () => new Date().toISOString();
+const id = () => crypto.randomUUID();
+const sha256 = value => crypto.createHash("sha256").update(value).digest("hex");
+const encrypt = value => {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", Buffer.from(process.env.ENCRYPTION_KEY, "hex"), iv);
+  const data = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
+  return [iv.toString("hex"), cipher.getAuthTag().toString("hex"), data.toString("hex")].join(".");
+};
+const decrypt = value => {
+  const [iv, tag, data] = value.split(".").map((v, i) => Buffer.from(v, "hex"));
+  const decipher = crypto.createDecipheriv("aes-256-gcm", Buffer.from(process.env.ENCRYPTION_KEY, "hex"), iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
+};
+
+const audit = (org, user, action, details = {}) => db.prepare(
+  "INSERT INTO audit_events VALUES (?, ?, ?, ?, ?, ?)"
+).run(id(), org || null, user || null, action, JSON.stringify(details), now());
+
+app.use(helmet({ contentSecurityPolicy: false }));
+app.use(cors({
+  origin: (process.env.CORS_ORIGINS || "http://localhost:3000").split(",").map(x => x.trim()),
+  credentials: true
+}));
+app.use(express.json({ limit: "2mb" }));
+app.use("/api", rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: true, legacyHeaders: false }));
+app.use(express.static("public"));
+
+const auth = (req, res, next) => {
+  try {
+    const token = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
+    if (!token) return res.status(401).json({ error: "Authentication required" });
+    const claims = jwt.verify(token, process.env.JWT_SECRET);
+    const user = db.prepare(
+      "SELECT id, organization_id, email, role FROM users WHERE id = ?"
+    ).get(claims.sub);
+    if (!user) return res.status(401).json({ error: "Account unavailable" });
+    req.user = user;
+    next();
+  } catch {
+    return res.status(401).json({ error: "Invalid or expired session" });
+  }
+};
+const owner = (req, res, next) => {
+  if (!["owner", "admin"].includes(req.user.role)) return res.status(403).json({ error: "Administrator permission required" });
+  next();
+};
+const asyncRoute = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+const orgId = req => req.user.organization_id;
+
+function providerReady(provider) {
+  return ({
+    gemini: Boolean(process.env.GEMINI_API_KEY),
+    openai: Boolean(process.env.OPENAI_API_KEY),
+    anthropic: Boolean(process.env.ANTHROPIC_API_KEY),
+    ollama: Boolean(process.env.OLLAMA_URL)
+  })[provider] === true;
+}
+
+async function generate({ provider, model, prompt, history = [], temperature = 0.4, maxTokens = 2048 }) {
+  if (!providerReady(provider)) throw new Error(`Provider ${provider} is not configured`);
+  const messages = history.map(m => ({ role: m.role, content: m.content }));
+  let output = "";
+
+  if (provider === "openai") {
+    const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+    const result = await client.chat.completions.create({
+      model: model || "gpt-4o-mini",
+      messages: [...messages, { role: "user", content: prompt }],
+      temperature, max_tokens: maxTokens
+    });
+    output = result.choices[0]?.message?.content || "";
+  } else if (provider === "anthropic") {
+    const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+    const result = await client.messages.create({
+      model: model || "claude-3-5-haiku-latest",
+      max_tokens: maxTokens,
+      temperature,
+      messages: [...messages.filter(m => m.role !== "system"), { role: "user", content: prompt }]
+    });
+    output = result.content.filter(c => c.type === "text").map(c => c.text).join("\n");
+  } else if (provider === "gemini") {
+    const client = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+    const result = await client.models.generateContent({
+      model: model || "gemini-2.5-flash",
+      contents: [...history.map(m => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] })), { role: "user", parts: [{ text: prompt }] }],
+      config: { temperature, maxOutputTokens: maxTokens }
+    });
+    output = result.text || "";
+  } else if (provider === "ollama") {
+    const base = (process.env.OLLAMA_URL || "http://127.0.0.1:11434").replace(/\/$/, "");
+    const response = await fetch(`${base}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(120_000),
+      body: JSON.stringify({
+        model: model || "qwen2.5:0.5b",
+        messages: [...messages, { role: "user", content: prompt }],
+        stream: false, keep_alive: 0, options: { temperature, num_predict: maxTokens }
+      })
+    });
+    if (!response.ok) throw new Error(`Ollama returned HTTP ${response.status}: ${await response.text()}`);
+    const result = await response.json();
+    output = result.message?.content || "";
+  } else {
+    throw new Error("Unsupported model provider");
+  }
+
+  if (!output.trim()) throw new Error(`${provider} returned an empty response`);
+  return output;
+}
+
+const chatSchema = z.object({
+  prompt: z.string().min(1).max(30_000),
+  provider: z.enum(["gemini", "openai", "anthropic", "ollama"]).default("gemini"),
+  model: z.string().max(120).optional(),
+  conversationId: z.string().uuid().optional(),
+  temperature: z.number().min(0).max(2).optional(),
+  maxTokens: z.number().int().min(1).max(8192).optional()
+});
+
+app.get("/api/v1/health", (req, res) => res.json({
+  status: "ok", service: "ARTEX AI", version: "2.0.0", time: now(),
+  database: db.prepare("PRAGMA integrity_check").get().integrity_check
+}));
+
+app.post("/api/v1/auth/register", asyncRoute(async (req, res) => {
+  const schema = z.object({
+    organization: z.string().min(2).max(100),
+    email: z.string().email().max(254),
+    password: z.string().min(12).max(128)
+  });
+  const data = schema.parse(req.body);
+  const userId = id(), organizationId = id();
+  const passwordHash = await bcrypt.hash(data.password, 12);
+  const create = db.transaction(() => {
+    db.prepare("INSERT INTO organizations VALUES (?, ?, 'free', ?)").run(organizationId, data.organization, now());
+    db.prepare("INSERT INTO users VALUES (?, ?, ?, ?, 'owner', ?)").run(userId, organizationId, data.email.toLowerCase(), passwordHash, now());
+  });
+  try { create(); } catch (e) {
+    if (String(e.message).includes("UNIQUE")) return res.status(409).json({ error: "Email already registered" });
+    throw e;
+  }
+  audit(organizationId, userId, "account.registered");
+  const token = jwt.sign({ sub: userId }, process.env.JWT_SECRET, { expiresIn: "12h", issuer: "artex-ai" });
+  res.status(201).json({ token, user: { id: userId, email: data.email, role: "owner" }, organization: { id: organizationId, name: data.organization } });
+}));
+
+app.post("/api/v1/auth/login", asyncRoute(async (req, res) => {
+  const data = z.object({ email: z.string().email(), password: z.string().min(1) }).parse(req.body);
+  const user = db.prepare("SELECT * FROM users WHERE email = ?").get(data.email.toLowerCase());
+  if (!user || !(await bcrypt.compare(data.password, user.password_hash))) return res.status(401).json({ error: "Invalid email or password" });
+  const token = jwt.sign({ sub: user.id }, process.env.JWT_SECRET, { expiresIn: "12h", issuer: "artex-ai" });
+  audit(user.organization_id, user.id, "account.login");
+  res.json({ token, user: { id: user.id, email: user.email, role: user.role } });
+}));
+
+app.get("/api/v1/auth/me", auth, (req, res) => res.json({ user: req.user }));
+
+app.get("/api/v1/models", auth, (req, res) => res.json({
+  providers: ["gemini", "openai", "anthropic", "ollama"].map(provider => ({
+    provider, configured: providerReady(provider)
+  }))
+}));
+
+app.post("/api/v1/chat", auth, asyncRoute(async (req, res) => {
+  const data = chatSchema.parse(req.body);
+  let conversation;
+  if (data.conversationId) {
+    conversation = db.prepare("SELECT * FROM conversations WHERE id = ? AND organization_id = ? AND user_id = ?")
+      .get(data.conversationId, orgId(req), req.user.id);
+    if (!conversation) return res.status(404).json({ error: "Conversation not found" });
+  } else {
+    const conversationId = id();
+    db.prepare("INSERT INTO conversations VALUES (?, ?, ?, ?, ?)").run(conversationId, orgId(req), req.user.id, data.prompt.slice(0, 80), now());
+    conversation = { id: conversationId };
+  }
+  const history = db.prepare(
+    "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 30"
+  ).all(conversation.id).reverse();
+  const provider = data.provider;
+  const model = data.model || ({
+    gemini: "gemini-2.5-flash", openai: "gpt-4o-mini",
+    anthropic: "claude-3-5-haiku-latest", ollama: "qwen2.5:0.5b"
+  })[provider];
+  const answer = await generate({
+    provider, model, prompt: data.prompt, history,
+    temperature: data.temperature, maxTokens: data.maxTokens
+  });
+  const insert = db.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)");
+  const save = db.transaction(() => {
+    insert.run(id(), conversation.id, "user", data.prompt, provider, model, now());
+    insert.run(id(), conversation.id, "assistant", answer, provider, model, now());
+    db.prepare("INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(id(), orgId(req), req.user.id, provider, model, data.prompt.length, answer.length, now());
+  });
+  save();
+  audit(orgId(req), req.user.id, "chat.completed", { provider, model, conversationId: conversation.id });
+  res.json({ conversationId: conversation.id, provider, model, answer });
+}));
+
+app.get("/api/v1/conversations", auth, (req, res) => {
+  res.json(db.prepare("SELECT id, title, created_at FROM conversations WHERE organization_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 100")
+    .all(orgId(req), req.user.id));
+});
+app.get("/api/v1/conversations/:id", auth, (req, res) => {
+  const conversation = db.prepare("SELECT * FROM conversations WHERE id = ? AND organization_id = ? AND user_id = ?")
+    .get(req.params.id, orgId(req), req.user.id);
+  if (!conversation) return res.status(404).json({ error: "Conversation not found" });
+  res.json({ ...conversation, messages: db.prepare("SELECT role, content, provider, model, created_at FROM messages WHERE conversation_id = ? ORDER BY created_at")
+    .all(conversation.id) });
+});
+
+app.get("/api/v1/agents", auth, (req, res) => res.json(db.prepare("SELECT * FROM agents WHERE organization_id = ? ORDER BY created_at").all(orgId(req))));
+app.post("/api/v1/agents", auth, owner, (req, res) => {
+  const data = z.object({
+    name: z.string().min(2).max(80), role: z.string().min(5).max(2000),
+    provider: z.enum(["gemini", "openai", "anthropic", "ollama"]),
+    model: z.string().min(1).max(120)
+  }).parse(req.body);
+  const agentId = id();
+  db.prepare("INSERT INTO agents VALUES (?, ?, ?, ?, ?, ?, 1, ?)").run(
+    agentId, orgId(req), data.name, data.role, data.provider, data.model, now()
+  );
+  audit(orgId(req), req.user.id, "agent.created", { agentId });
+  res.status(201).json(db.prepare("SELECT * FROM agents WHERE id = ?").get(agentId));
+});
+app.patch("/api/v1/agents/:id", auth, owner, (req, res) => {
+  const data = z.object({ enabled: z.boolean().optional(), name: z.string().min(2).max(80).optional(), role: z.string().min(5).max(2000).optional() }).parse(req.body);
+  const agent = db.prepare("SELECT * FROM agents WHERE id = ? AND organization_id = ?").get(req.params.id, orgId(req));
+  if (!agent) return res.status(404).json({ error: "Agent not found" });
+  db.prepare("UPDATE agents SET enabled = ?, name = ?, role = ? WHERE id = ? AND organization_id = ?")
+    .run(data.enabled === undefined ? agent.enabled : Number(data.enabled), data.name || agent.name, data.role || agent.role, agent.id, orgId(req));
+  res.json(db.prepare("SELECT * FROM agents WHERE id = ?").get(agent.id));
+});
+
+app.post("/api/v1/tasks", auth, (req, res) => {
+  const data = z.object({ title: z.string().min(2).max(160), description: z.string().min(3).max(12000), agentId: z.string().uuid().optional() }).parse(req.body);
+  if (data.agentId && !db.prepare("SELECT id FROM agents WHERE id = ? AND organization_id = ? AND enabled = 1").get(data.agentId, orgId(req))) return res.status(400).json({ error: "Agent unavailable" });
+  const taskId = id();
+  db.prepare("INSERT INTO tasks VALUES (?, ?, ?, ?, ?, 'queued', NULL, NULL, ?, ?, ?)").run(taskId, orgId(req), data.agentId || null, data.title, data.description, req.user.id, now(), now());
+  db.prepare("INSERT INTO task_events VALUES (?, ?, 'created', ?, ?)").run(id(), taskId, JSON.stringify({ status: "queued" }), now());
+  audit(orgId(req), req.user.id, "task.created", { taskId });
+  res.status(201).json(db.prepare("SELECT * FROM tasks WHERE id = ?").get(taskId));
+});
+app.get("/api/v1/tasks", auth, (req, res) => res.json(db.prepare("SELECT * FROM tasks WHERE organization_id = ? ORDER BY created_at DESC LIMIT 200").all(orgId(req))));
+app.get("/api/v1/tasks/:id", auth, (req, res) => {
+  const task = db.prepare("SELECT * FROM tasks WHERE id = ? AND organization_id = ?").get(req.params.id, orgId(req));
+  if (!task) return res.status(404).json({ error: "Task not found" });
+  res.json({ ...task, events: db.prepare("SELECT event, detail, created_at FROM task_events WHERE task_id = ? ORDER BY created_at").all(task.id) });
+});
+
+async function runTask(taskId, organizationId, userId) {
+  const task = db.prepare("SELECT * FROM tasks WHERE id = ? AND organization_id = ?").get(taskId, organizationId);
+  if (!task || task.status !== "queued") throw new Error("Task is not queued");
+  if (!task.agent_id) throw new Error("Task needs an assigned agent");
+  const agent = db.prepare("SELECT * FROM agents WHERE id = ? AND organization_id = ? AND enabled = 1").get(task.agent_id, organizationId);
+  if (!agent) throw new Error("Assigned agent is unavailable");
+  db.prepare("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ?").run(now(), taskId);
+  db.prepare("INSERT INTO task_events VALUES (?, ?, 'started', ?, ?)").run(id(), taskId, JSON.stringify({ agent: agent.name }), now());
+  try {
+    const result = await generate({
+      provider: agent.provider, model: agent.model,
+      prompt: `You are ${agent.name}. Role: ${agent.role}\n\nComplete this task. State assumptions, distinguish verified facts from uncertainty, and return actionable results.\n\nTask: ${task.title}\n${task.description}`
+    });
+    db.prepare("UPDATE tasks SET status = 'completed', result = ?, updated_at = ? WHERE id = ?").run(result, now(), taskId);
+    db.prepare("INSERT INTO task_events VALUES (?, ?, 'completed', ?, ?)").run(id(), taskId, JSON.stringify({ outputCharacters: result.length }), now());
+    audit(organizationId, userId, "task.completed", { taskId, agentId: agent.id });
+  } catch (error) {
+    db.prepare("UPDATE tasks SET status = 'failed', error = ?, updated_at = ? WHERE id = ?").run(String(error.message || error), now(), taskId);
+    db.prepare("INSERT INTO task_events VALUES (?, ?, 'failed', ?, ?)").run(id(), taskId, JSON.stringify({ error: String(error.message || error) }), now());
+    throw error;
+  }
+}
+app.post("/api/v1/tasks/:id/run", auth, asyncRoute(async (req, res) => {
+  const task = db.prepare("SELECT * FROM tasks WHERE id = ? AND organization_id = ?").get(req.params.id, orgId(req));
+  if (!task) return res.status(404).json({ error: "Task not found" });
+  await runTask(task.id, orgId(req), req.user.id);
+  res.json(db.prepare("SELECT * FROM tasks WHERE id = ?").get(task.id));
+}));
+
+app.post("/api/v1/council/run", auth, asyncRoute(async (req, res) => {
+  const data = z.object({ prompt: z.string().min(1).max(12000), agentIds: z.array(z.string().uuid()).min(2).max(14) }).parse(req.body);
+  const agents = data.agentIds.map(agentId => db.prepare("SELECT * FROM agents WHERE id = ? AND organization_id = ? AND enabled = 1").get(agentId, orgId(req)));
+  if (agents.some(a => !a)) return res.status(400).json({ error: "One or more agents are unavailable" });
+  const results = [];
+  // Sequential by design to keep local-model memory bounded.
+  for (const agent of agents) {
+    const answer = await generate({
+      provider: agent.provider, model: agent.model,
+      prompt: `You are ${agent.name}. Role: ${agent.role}\nAnalyze this request independently. Give your conclusion, evidence, risks and uncertainties.\n\n${data.prompt}`
+    });
+    results.push({ agentId: agent.id, agent: agent.name, answer });
+  }
+  const synthesis = await generate({
+    provider: agents[0].provider, model: agents[0].model,
+    prompt: `Synthesize these independent agent responses. Identify agreement, disagreements, evidence gaps and a final recommendation.\n\n${JSON.stringify(results)}`
+  });
+  audit(orgId(req), req.user.id, "council.completed", { agents: agents.length });
+  res.json({ results, synthesis, execution: "sequential" });
+}));
+
+app.post("/api/v1/memory", auth, (req, res) => {
+  const data = z.object({ content: z.string().min(1).max(20000), scope: z.enum(["private", "shared"]).default("private"), metadata: z.record(z.any()).default({}) }).parse(req.body);
+  const memoryId = id();
+  db.prepare("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?, ?)").run(memoryId, orgId(req), req.user.id, data.scope, data.content, JSON.stringify(data.metadata), now());
+  db.prepare("INSERT INTO memory_search VALUES (?, ?, ?)").run(memoryId, orgId(req), data.content);
+  audit(orgId(req), req.user.id, "memory.created", { memoryId, scope: data.scope });
+  res.status(201).json({ id: memoryId });
+});
+app.get("/api/v1/memory/search", auth, (req, res) => {
+  const q = String(req.query.q || "").trim();
+  if (!q || q.length > 200) return res.status(400).json({ error: "Provide a search query up to 200 characters" });
+  const terms = q.replace(/[^\p{L}\p{N}\s_-]/gu, " ").trim().split(/\s+/).filter(Boolean);
+  if (!terms.length) return res.json([]);
+  const match = terms.map(t => `"${t.replace(/"/g, '""')}"`).join(" OR ");
+  const results = db.prepare(`
+    SELECT m.id, m.content, m.scope, m.metadata, m.created_at
+    FROM memory_search s JOIN memories m ON m.id = s.memory_id
+    WHERE s.organization_id = ? AND memory_search MATCH ?
+      AND (m.scope = 'shared' OR m.user_id = ?)
+    ORDER BY rank LIMIT 30
+  `).all(orgId(req), match, req.user.id);
+  res.json(results);
+});
+app.delete("/api/v1/memory/:id", auth, (req, res) => {
+  const memory = db.prepare("SELECT * FROM memories WHERE id = ? AND organization_id = ? AND (scope = 'shared' OR user_id = ?)").get(req.params.id, orgId(req), req.user.id);
+  if (!memory) return res.status(404).json({ error: "Memory not found" });
+  db.prepare("DELETE FROM memory_search WHERE memory_id = ?").run(memory.id);
+  db.prepare("DELETE FROM memories WHERE id = ?").run(memory.id);
+  audit(orgId(req), req.user.id, "memory.deleted", { memoryId: memory.id });
+  res.status(204).end();
+});
+
+app.post("/api/v1/workflows", auth, owner, (req, res) => {
+  const data = z.object({
+    name: z.string().min(2).max(100),
+    steps: z.array(z.object({
+      type: z.enum(["agent_task"]),
+      agentId: z.string().uuid(),
+      title: z.string().min(2).max(160),
+      description: z.string().min(3).max(12000)
+    })).min(1).max(30)
+  }).parse(req.body);
+  for (const step of data.steps) {
+    if (!db.prepare("SELECT id FROM agents WHERE id = ? AND organization_id = ? AND enabled = 1").get(step.agentId, orgId(req))) return res.status(400).json({ error: `Agent unavailable: ${step.agentId}` });
+  }
+  const workflowId = id();
+  db.prepare("INSERT INTO workflows VALUES (?, ?, ?, ?, 1, ?)").run(workflowId, orgId(req), data.name, JSON.stringify(data.steps), now());
+  audit(orgId(req), req.user.id, "workflow.created", { workflowId });
+  res.status(201).json(db.prepare("SELECT * FROM workflows WHERE id = ?").get(workflowId));
+});
+app.get("/api/v1/workflows", auth, (req, res) => res.json(db.prepare("SELECT * FROM workflows WHERE organization_id = ? ORDER BY created_at DESC").all(orgId(req))));
+app.post("/api/v1/workflows/:id/run", auth, asyncRoute(async (req, res) => {
+  const workflow = db.prepare("SELECT * FROM workflows WHERE id = ? AND organization_id = ? AND enabled = 1").get(req.params.id, orgId(req));
+  if (!workflow) return res.status(404).json({ error: "Workflow not found" });
+  const runId = id();
+  db.prepare("INSERT INTO workflow_runs VALUES (?, ?, ?, 'running', NULL, NULL, ?, NULL)").run(runId, workflow.id, orgId(req), now());
+  const outputs = [];
+  try {
+    for (const step of JSON.parse(workflow.definition)) {
+      const taskId = id();
+      db.prepare("INSERT INTO tasks VALUES (?, ?, ?, ?, ?, 'queued', NULL, NULL, ?, ?, ?)").run(taskId, orgId(req), step.agentId, step.title, step.description, req.user.id, now(), now());
+      await runTask(taskId, orgId(req), req.user.id);
+      outputs.push(db.prepare("SELECT id, status, result FROM tasks WHERE id = ?").get(taskId));
+    }
+    db.prepare("UPDATE workflow_runs SET status = 'completed', result = ?, finished_at = ? WHERE id = ?").run(JSON.stringify(outputs), now(), runId);
+    res.json({ runId, status: "completed", outputs });
+  } catch (error) {
+    db.prepare("UPDATE workflow_runs SET status = 'failed', error = ?, finished_at = ? WHERE id = ?").run(String(error.message || error), now(), runId);
+    throw error;
+  }
+}));
+
+app.get("/api/v1/analytics/usage", auth, (req, res) => {
+  res.json(db.prepare(`
+    SELECT provider, model, COUNT(*) AS requests,
+      SUM(input_chars) AS input_characters, SUM(output_chars) AS output_characters
+    FROM usage WHERE organization_id = ?
+    GROUP BY provider, model ORDER BY requests DESC
+  `).all(orgId(req)));
+});
+app.get("/api/v1/audit", auth, owner, (req, res) => {
+  res.json(db.prepare("SELECT action, details, created_at FROM audit_events WHERE organization_id = ? ORDER BY created_at DESC LIMIT 250").all(orgId(req)));
+});
+
+app.post("/api/v1/api-keys", auth, owner, (req, res) => {
+  const name = z.string().min(2).max(80).parse(req.body.name);
+  const secret = `artex_${crypto.randomBytes(32).toString("hex")}`;
+  const keyId = id();
+  db.prepare("INSERT INTO api_keys VALUES (?, ?, ?, ?, ?, NULL)").run(keyId, orgId(req), name, sha256(secret), now());
+  audit(orgId(req), req.user.id, "api_key.created", { keyId, name });
+  res.status(201).json({ id: keyId, name, key: secret, warning: "Copy this key now. It cannot be retrieved again." });
+});
+app.delete("/api/v1/api-keys/:id", auth, owner, (req, res) => {
+  const result = db.prepare("UPDATE api_keys SET revoked_at = ? WHERE id = ? AND organization_id = ? AND revoked_at IS NULL").run(now(), req.params.id, orgId(req));
+  if (!result.changes) return res.status(404).json({ error: "API key not found or already revoked" });
+  audit(orgId(req), req.user.id, "api_key.revoked", { keyId: req.params.id });
+  res.status(204).end();
+});
+
+let stripe;
+if (process.env.STRIPE_SECRET_KEY) stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+
+app.post("/api/v1/billing/checkout", auth, asyncRoute(async (req, res) => {
+  if (!stripe || !process.env.STRIPE_PRICE_ID) return res.status(503).json({ error: "Stripe billing is not configured" });
+  const org = db.prepare("SELECT * FROM organizations WHERE id = ?").get(orgId(req));
+  const session = await stripe.checkout.sessions.create({
+    mode: "subscription",
+    line_items: [{ price: process.env.STRIPE_PRICE_ID, quantity: 1 }],
+    success_url: `${process.env.APP_URL}/?billing=success`,
+    cancel_url: `${process.env.APP_URL}/?billing=cancelled`,
+    client_reference_id: org.id,
+    metadata: { organizationId: org.id }
+  });
+  res.json({ url: session.url });
+}));
+
+// Stripe webhook uses raw body and signature verification.
+app.post("/api/v1/billing/webhook", express.raw({ type: "application/json" }), asyncRoute(async (req, res) => {
+  if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET) return res.status(503).end();
+  const event = stripe.webhooks.constructEvent(req.body, req.headers["stripe-signature"], process.env.STRIPE_WEBHOOK_SECRET);
+  if (event.type === "checkout.session.completed") {
+    const session = event.data.object;
+    if (session.metadata?.organizationId) {
+      db.prepare("UPDATE organizations SET plan = 'paid' WHERE id = ?").run(session.metadata.organizationId);
+      audit(session.metadata.organizationId, null, "billing.subscription_activated");
+    }
+  }
+  if (event.type === "customer.subscription.deleted") {
+    const subscription = event.data.object;
+    const orgIdFromMetadata = subscription.metadata?.organizationId;
+    if (orgIdFromMetadata) db.prepare("UPDATE organizations SET plan = 'free' WHERE id = ?").run(orgIdFromMetadata);
+  }
+  res.json({ received: true });
+}));
+
+app.get("/api/v1/admin/overview", auth, owner, (req, res) => {
+  const org = orgId(req);
+  res.json({
+    organization: db.prepare("SELECT id, name, plan, created_at FROM organizations WHERE id = ?").get(org),
+    users: db.prepare("SELECT COUNT(*) AS count FROM users WHERE organization_id = ?").get(org).count,
+    agents: db.prepare("SELECT COUNT(*) AS count FROM agents WHERE organization_id = ?").get(org).count,
+    tasks: db.prepare("SELECT status, COUNT(*) AS count FROM tasks WHERE organization_id = ? GROUP BY status").all(org),
+    workflows: db.prepare("SELECT COUNT(*) AS count FROM workflows WHERE organization_id = ?").get(org).count,
+    memories: db.prepare("SELECT COUNT(*) AS count FROM memories WHERE organization_id = ?").get(org).count
+  });
+});
+
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err instanceof z.ZodError) return res.status(400).json({ error: "Validation failed", details: err.issues });
+  console.error(JSON.stringify({ level: "error", message: err.message, path: req.path, time: now() }));
+  res.status(500).json({ error: "Request failed", message: process.env.NODE_ENV === "production" ? "Internal server error" : err.message });
+});
+
+app.listen(port, () => {
+  console.log(`ARTEX AI listening on http://localhost:${port}`);
+  console.log(`Health: http://localhost:${port}/api/v1/health`);
+});
+JS
+
+cat > public/index.html <<'HTML'
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ARTEX AI</title>
+<style>
+:root{color-scheme:dark;font-family:Inter,system-ui,sans-serif;background:#0b1020;color:#edf2ff}
+*{box-sizing:border-box}body{margin:0}header{padding:18px 24px;border-bottom:1px solid #27324b;display:flex;justify-content:space-between;align-items:center}
+main{max-width:1100px;margin:28px auto;padding:0 18px}.panel{background:#121a2e;border:1px solid #27324b;border-radius:14px;padding:20px;margin:16px 0}
+input,textarea,select,button{font:inherit;border-radius:8px;padding:11px;border:1px solid #364563;background:#0c1427;color:#fff}
+input,textarea,select{width:100%;margin:6px 0 12px}textarea{min-height:110px}button{cursor:pointer;background:#6258e8;border:0;font-weight:700;margin:5px 5px 5px 0}
+button.secondary{background:#293650}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#09101e;padding:14px;border-radius:8px;max-height:420px;overflow:auto}
+small,.muted{color:#a6b2ca}.hidden{display:none}.tabs button{background:#293650}.tabs button.active{background:#6258e8}
+</style>
+</head>
+<body>
+<header><strong>ARTEX AI <span class="muted">Enterprise</span></strong><span id="status" class="muted">Not connected</span></header>
+<main>
+<section id="auth" class="panel">
+<h2>Access ARTEX AI</h2>
+<div class="grid">
+<div><h3>Create organization</h3><input id="org" placeholder="Organization name"><input id="regEmail" type="email" placeholder="Email"><input id="regPass" type="password" placeholder="Password (12+ characters)"><button onclick="register()">Create account</button></div>
+<div><h3>Sign in</h3><input id="loginEmail" type="email" placeholder="Email"><input id="loginPass" type="password" placeholder="Password"><button onclick="login()">Sign in</button></div>
+</div><pre id="authOut"></pre>
+</section>
+<section id="app" class="hidden">
+<div class="tabs">
+<button class="active" data-tab="chat">AI Chat</button><button data-tab="agents">Agents</button><button data-tab="tasks">Tasks</button><button data-tab="council">Council</button><button data-tab="memory">Knowledge</button><button data-tab="workflows">Workflows</button><button data-tab="admin">Admin</button><button class="secondary" onclick="logout()">Sign out</button>
+</div>
+<section id="chat" class="panel">
+<h2>AI Chat</h2><div class="grid"><select id="provider"><option value="gemini">Gemini</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="ollama">Ollama</option></select><input id="model" placeholder="Model (optional)"></div>
+<textarea id="prompt" placeholder="Ask ARTEX AI..."></textarea><button onclick="sendChat()">Send</button><pre id="chatOut"></pre>
+</section>
+<section id="agents" class="panel hidden"><h2>Agent Registry</h2><input id="agentName" placeholder="Agent name"><input id="agentRole" placeholder="Agent role"><div class="grid"><select id="agentProvider"><option>gemini</option><option>openai</option><option>anthropic</option><option>ollama</option></select><input id="agentModel" placeholder="Model name"></div><button onclick="createAgent()">Create agent</button><button class="secondary" onclick="loadAgents()">Refresh</button><pre id="agentsOut"></pre></section>
+<section id="tasks" class="panel hidden"><h2>Task Manager</h2><input id="taskTitle" placeholder="Task title"><textarea id="taskDescription" placeholder="Task description"></textarea><select id="taskAgent"></select><button onclick="createTask()">Create task</button><button class="secondary" onclick="loadTasks()">Refresh</button><pre id="tasksOut"></pre></section>
+<section id="council" class="panel hidden"><h2>Agent Council</h2><p class="muted">Select two or more registered agents. They run sequentially to protect local memory.</p><textarea id="councilPrompt" placeholder="Question or complex task"></textarea><div id="councilAgents"></div><button onclick="runCouncil()">Run council</button><pre id="councilOut"></pre></section>
+<section id="memory" class="panel hidden"><h2>Knowledge Memory</h2><textarea id="memoryText" placeholder="Knowledge to save"></textarea><select id="memoryScope"><option value="private">Private</option><option value="shared">Shared with organization</option></select><button onclick="saveMemory()">Save memory</button><input id="memoryQuery" placeholder="Search knowledge"><button onclick="searchMemory()">Search</button><pre id="memoryOut"></pre></section>
+<section id="workflows" class="panel hidden"><h2>Workflow Builder</h2><p class="muted">Build sequential agent-task pipelines.</p><input id="workflowName" placeholder="Workflow name"><textarea id="workflowSteps" placeholder='JSON steps: [{"type":"agent_task","agentId":"AGENT_UUID","title":"Research","description":"Research the topic"}]'></textarea><button onclick="createWorkflow()">Create workflow</button><button class="secondary" onclick="loadWorkflows()">Refresh</button><pre id="workflowsOut"></pre></section>
+<section id="admin" class="panel hidden"><h2>Administration</h2><button onclick="loadAdmin()">Refresh overview</button><button class="secondary" onclick="loadModels()">Provider status</button><button class="secondary" onclick="loadAudit()">Audit events</button><button class="secondary" onclick="checkout()">Manage subscription</button><pre id="adminOut"></pre></section>
+</section>
+</main>
+<script>
+let token=localStorage.getItem("artex_token")||"";
+const $=id=>document.getElementById(id);
+const out=(id,value)=>$(id).textContent=typeof value==="string"?value:JSON.stringify(value,null,2);
+async function api(path,options={}) {
+ const response=await fetch("/api/v1"+path,{...options,headers:{"Content-Type":"application/json",...(token?{Authorization:"Bearer "+token}:{}),...(options.headers||{})}});
+ const data=response.status===204?null:await response.json();
+ if(!response.ok)throw new Error(data?.message||data?.error||response.statusText);
+ return data;
+}
+function showApp(){ $("auth").classList.add("hidden");$("app").classList.remove("hidden");$("status").textContent="Authenticated";loadAgents(); }
+async function register(){try{const d=await api("/auth/register",{method:"POST",body:JSON.stringify({organization:$("org").value,email:$("regEmail").value,password:$("regPass").value})});token=d.token;localStorage.setItem("artex_token",token);showApp()}catch(e){out("authOut",e.message)}}
+async function login(){try{const d=await api("/auth/login",{method:"POST",body:JSON.stringify({email:$("loginEmail").value,password:$("loginPass").value})});token=d.token;localStorage.setItem("artex_token",token);showApp()}catch(e){out("authOut",e.message)}}
+function logout(){token="";localStorage.removeItem("artex_token");location.reload()}
+document.querySelectorAll("[data-tab]").forEach(b=>b.onclick=()=>{document.querySelectorAll("[data-tab]").forEach(x=>x.classList.toggle("active",x===b));["chat","agents","tasks","council","memory","workflows","admin"].forEach(id=>$(id).classList.toggle("hidden",id!==b.dataset.tab));});
+async function sendChat(){try{const d=await api("/chat",{method:"POST",body:JSON.stringify({prompt:$("prompt").value,provider:$("provider").value,model:$("model").value||undefined})});out("chatOut",d.answer)}catch(e){out("chatOut",e.message)}}
+async function createAgent(){try{await api("/agents",{method:"POST",body:JSON.stringify({name:$("agentName").value,role:$("agentRole").value,provider:$("agentProvider").value,model:$("agentModel").value})});loadAgents()}catch(e){out("agentsOut",e.message)}}
+async function loadAgents(){try{const d=await api("/agents");out("agentsOut",d);$("taskAgent").innerHTML=d.map(a=>`<option value="${a.id}">${a.name} (${a.model})</option>`).join("");$("councilAgents").innerHTML=d.map(a=>`<label><input type="checkbox" value="${a.id}" style="width:auto">${a.name}</label><br>`).join("")}catch(e){out("agentsOut",e.message)}}
+async function createTask(){try{const d=await api("/tasks",{method:"POST",body:JSON.stringify({title:$("taskTitle").value,description:$("taskDescription").value,agentId:$("taskAgent").value})});await api("/tasks/"+d.id+"/run",{method:"POST"});loadTasks()}catch(e){out("tasksOut",e.message)}}
+async function loadTasks(){try{out("tasksOut",await api("/tasks"))}catch(e){out("tasksOut",e.message)}}
+async function runCouncil(){try{const ids=[...$("councilAgents").querySelectorAll("input:checked")].map(x=>x.value);out("councilOut",await api("/council/run",{method:"POST",body:JSON.stringify({prompt:$("councilPrompt").value,agentIds:ids})}))}catch(e){out("councilOut",e.message)}}
+async function saveMemory(){try{out("memoryOut",await api("/memory",{method:"POST",body:JSON.stringify({content:$("memoryText").value,scope:$("memoryScope").value})}))}catch(e){out("memoryOut",e.message)}}
+async function searchMemory(){try{out("memoryOut",await api("/memory/search?q="+encodeURIComponent($("memoryQuery").value)))}catch(e){out("memoryOut",e.message)}}
+async function createWorkflow(){try{const steps=JSON.parse($("workflowSteps").value);out("workflowsOut",await api("/workflows",{method:"POST",body:JSON.stringify({name:$("workflowName").value,steps})}))}catch(e){out("workflowsOut",e.message)}}
+async function loadWorkflows(){try{out("workflowsOut",await api("/workflows"))}catch(e){out("workflowsOut",e.message)}}
+async function loadAdmin(){try{out("adminOut",await api("/admin/overview"))}catch(e){out("adminOut",e.message)}}
+async function loadModels(){try{out("adminOut",await api("/models"))}catch(e){out("adminOut",e.message)}}
+async function loadAudit(){try{out("adminOut",await api("/audit"))}catch(e){out("adminOut",e.message)}}
+async function checkout(){try{const d=await api("/billing/checkout",{method:"POST",body:"{}"});location.href=d.url}catch(e){out("adminOut",e.message)}}
+if(token)api("/auth/me").then(showApp).catch(logout);
+</script>
+</body></html>
+HTML
+
+cat > test.mjs <<'TEST'
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+
+test("ARTEX application source and UI exist", () => {
+  assert.ok(fs.existsSync("./server.mjs"));
+  assert.ok(fs.existsSync("./public/index.html"));
+  assert.ok(fs.readFileSync("./server.mjs", "utf8").includes("/api/v1/council/run"));
+  assert.ok(fs.readFileSync("./server.mjs", "utf8").includes("memory_search"));
+});
+TEST
+
+cat > README.md <<'DOC'
+# ARTEX AI
+
+## Install
+1. Install Node.js 20 or newer.
+2. Copy `.env.example` to `.env`.
+3. Set a long random `JWT_SECRET`.
+4. Set `ENCRYPTION_KEY` to 32 random bytes encoded as 64 hex characters:
+   `openssl rand -hex 32`
+5. Add provider credentials to `.env`.
+6. Run `npm install`.
+7. Run `npm test`.
+8. Run `npm start`.
+9. Open `http://localhost:3000`.
+
+## Important
+- The app uses SQLite and stores its database in `data/artex.sqlite`.
+- Keep `.env`, database files, and backups private.
+- Configure `CORS_ORIGINS` to exact trusted origins.
+- Configure Stripe webhook endpoint `/api/v1/billing/webhook`.
+- Stripe subscription state updates require webhook delivery.
+- Ollama must be reachable from the server process.
+- This installer provides a functional foundation; complete production launch
+  still requires deployment-specific security review, backups, monitoring,
+  legal/privacy terms, billing verification, and load testing.
+DOC
+
+cp .env.example .env
+JWT_SECRET="$(openssl rand -hex 48)"
+ENCRYPTION_KEY="$(openssl rand -hex 32)"
+python3 - "$JWT_SECRET" "$ENCRYPTION_KEY" <<'PY'
+import sys
+p=".env"
+s=open(p).read().replace("replace-with-a-long-random-secret",sys.argv[1]).replace("replace-with-64-hex-characters",sys.argv[2])
+open(p,"w").write(s)
+PY
+
+npm install
+npm test
+
+echo
+echo "ARTEX AI installation complete."
+echo "Configure provider credentials in: $APP/.env"
+echo "Start the server with:"
+echo "  cd $APP && npm start"
+echo "Then open: http://localhost:3000"

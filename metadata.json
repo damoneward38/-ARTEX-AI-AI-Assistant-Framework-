@@ -1,0 +1,6 @@
+{
+  "name": "ספקצ'ר – תצוגת תלת-ממד אינטראקטיבית",
+  "description": "פלטפורמת תצוגה עתידנית בעברית עם מנוע תלת-ממד אינטראקטיבי, בקרת חומרים ומבט מרחבי למוצרים ומיצגים.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

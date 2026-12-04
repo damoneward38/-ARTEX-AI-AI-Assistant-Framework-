@@ -1,0 +1,56 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #1A1A1D;
+  --surface: #232327;
+  --surface-elevated: #2A2A2E;
+  --text: #E0E0E0;
+  --accent-1: #00B8D4;
+  --accent-2: #8A003C;
+  --accent-3: #B39DDB;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: 'Heebo', system-ui, -apple-system, sans-serif;
+    background-color: var(--bg);
+    color: var(--text);
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: 'Rubik', 'Heebo', system-ui, sans-serif;
+  }
+
+  .font-mono-tabular {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* 3D Spectacle Stage Utilities */
+.spectacle-perspective {
+  perspective: 960px;
+}
+
+.spectacle-preserve-3d {
+  transform-style: preserve-3d;
+}
+
+.spectacle-face {
+  backface-visibility: visible;
+  transform-style: preserve-3d;
+  transition: transform 420ms cubic-bezier(0.16, 1, 0.3, 1),
+    background 240ms ease,
+    border-color 240ms ease,
+    box-shadow 240ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .spectacle-face {
+    transition: none;
+  }
+}
