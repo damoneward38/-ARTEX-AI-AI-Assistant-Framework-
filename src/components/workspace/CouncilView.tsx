@@ -2,6 +2,12 @@ import React, { useEffect, useState } from 'react';
 import { AlertCircle, Users } from 'lucide-react';
 import { TranslationBundle } from '../../i18n/translations';
 import { apiRequest } from '../../lib/api';
+import {
+  loadUserDraft,
+  saveUserDraft,
+  subscribeWorkspaceAction,
+  subscribeWorkspaceUpdated,
+} from '../../lib/workspaceBridge';
 import { AgentRecord } from './AgentsView';
 
 interface CouncilResponse {
@@ -12,21 +18,63 @@ interface CouncilResponse {
 
 interface CouncilViewProps {
   token: string;
+  userId?: string;
   t: TranslationBundle['council'];
 }
 
-export const CouncilView: React.FC<CouncilViewProps> = ({ token, t }) => {
+interface CouncilDraft {
+  prompt: string;
+  selectedIds: string[];
+}
+
+export const CouncilView: React.FC<CouncilViewProps> = ({ token, userId, t }) => {
   const [agents, setAgents] = useState<AgentRecord[]>([]);
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [prompt, setPrompt] = useState('');
+  const [selectedIds, setSelectedIds] = useState<string[]>(() =>
+    loadUserDraft<CouncilDraft>(userId, 'council_form', { prompt: '', selectedIds: [] })
+      .selectedIds
+  );
+  const [prompt, setPrompt] = useState(() =>
+    loadUserDraft<CouncilDraft>(userId, 'council_form', { prompt: '', selectedIds: [] }).prompt
+  );
   const [running, setRunning] = useState(false);
   const [output, setOutput] = useState<CouncilResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    saveUserDraft<CouncilDraft>(userId, 'council_form', { prompt, selectedIds });
+  }, [userId, prompt, selectedIds]);
+
+  const loadAgents = () => {
     apiRequest<AgentRecord[]>('/agents', token)
-      .then((list) => setAgents(list.filter((a) => a.enabled === 1)))
+      .then((list) => {
+        const enabled = (Array.isArray(list) ? list : []).filter((a) => a.enabled === 1);
+        setAgents(enabled);
+      })
       .catch((err) => setError((err as Error).message));
+  };
+
+  useEffect(() => {
+    loadAgents();
+  }, [token]);
+
+  useEffect(() => {
+    const unsubUpdated = subscribeWorkspaceUpdated((scope) => {
+      if (scope === 'agents' || scope === 'all') {
+        loadAgents();
+      }
+    });
+
+    const unsubAction = subscribeWorkspaceAction((action) => {
+      if (action.type === 'fill_form' && action.target === 'council') {
+        const f = action.fields || {};
+        if (typeof f.prompt === 'string') setPrompt(f.prompt);
+      }
+    });
+
+    return () => {
+      unsubUpdated();
+      unsubAction();
+    };
   }, [token]);
 
   const toggleAgent = (id: string) => {

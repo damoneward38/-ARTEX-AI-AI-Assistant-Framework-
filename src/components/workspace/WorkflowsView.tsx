@@ -1,7 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { AlertCircle, GitBranch, Play, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { AlertCircle, CheckCircle2, GitBranch, Play, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { TranslationBundle } from '../../i18n/translations';
 import { apiRequest } from '../../lib/api';
+import {
+  loadUserDraft,
+  notifyWorkspaceUpdated,
+  saveUserDraft,
+  subscribeWorkspaceAction,
+  subscribeWorkspaceUpdated,
+} from '../../lib/workspaceBridge';
 import { AgentRecord } from './AgentsView';
 
 interface WorkflowStepDraft {
@@ -26,20 +33,48 @@ interface WorkflowRunResponse {
 
 interface WorkflowsViewProps {
   token: string;
+  userId?: string;
   t: TranslationBundle['workflows'];
+  deleteLabel: string;
 }
 
-export const WorkflowsView: React.FC<WorkflowsViewProps> = ({ token, t }) => {
+interface WorkflowFormDraft {
+  name: string;
+  steps: WorkflowStepDraft[];
+}
+
+export const WorkflowsView: React.FC<WorkflowsViewProps> = ({
+  token,
+  userId,
+  t,
+  deleteLabel,
+}) => {
   const [workflows, setWorkflows] = useState<WorkflowRecord[]>([]);
   const [agents, setAgents] = useState<AgentRecord[]>([]);
-  const [name, setName] = useState('');
-  const [steps, setSteps] = useState<WorkflowStepDraft[]>([
-    { agentId: '', title: '', description: '' },
-  ]);
+  const [name, setName] = useState(() =>
+    loadUserDraft<WorkflowFormDraft>(userId, 'workflow_form', {
+      name: '',
+      steps: [{ agentId: '', title: '', description: '' }],
+    }).name
+  );
+  const [steps, setSteps] = useState<WorkflowStepDraft[]>(() => {
+    const saved = loadUserDraft<WorkflowFormDraft>(userId, 'workflow_form', {
+      name: '',
+      steps: [{ agentId: '', title: '', description: '' }],
+    }).steps;
+    return Array.isArray(saved) && saved.length > 0
+      ? saved
+      : [{ agentId: '', title: '', description: '' }];
+  });
   const [runningId, setRunningId] = useState<string | null>(null);
   const [runOutput, setRunOutput] = useState<WorkflowRunResponse | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    saveUserDraft<WorkflowFormDraft>(userId, 'workflow_form', { name, steps });
+  }, [userId, name, steps]);
 
   const loadData = async () => {
     setError(null);
@@ -55,7 +90,11 @@ export const WorkflowsView: React.FC<WorkflowsViewProps> = ({ token, t }) => {
       setAgents(enabled);
       if (enabled.length > 0) {
         setSteps((prev) =>
-          prev.map((step) => (step.agentId ? step : { ...step, agentId: enabled[0].id }))
+          prev.map((step) =>
+            step.agentId && enabled.some((a) => a.id === step.agentId)
+              ? step
+              : { ...step, agentId: enabled[0].id }
+          )
         );
       }
     } catch (err) {
@@ -66,6 +105,40 @@ export const WorkflowsView: React.FC<WorkflowsViewProps> = ({ token, t }) => {
   useEffect(() => {
     loadData();
   }, [token]);
+
+  useEffect(() => {
+    const unsubUpdated = subscribeWorkspaceUpdated((scope) => {
+      if (scope === 'workflows' || scope === 'agents' || scope === 'all') {
+        void loadData();
+      }
+    });
+
+    const unsubAction = subscribeWorkspaceAction((action) => {
+      if (action.type === 'fill_form' && action.target === 'workflow') {
+        const f = action.fields || {};
+        setNotice(null);
+        if (typeof f.name === 'string') setName(f.name);
+        if (typeof f.title === 'string' || typeof f.description === 'string') {
+          setSteps((prev) => [
+            {
+              agentId: prev[0]?.agentId || agents[0]?.id || '',
+              title: typeof f.title === 'string' ? f.title : prev[0]?.title || '',
+              description:
+                typeof f.description === 'string'
+                  ? f.description
+                  : prev[0]?.description || '',
+            },
+            ...prev.slice(1),
+          ]);
+        }
+      }
+    });
+
+    return () => {
+      unsubUpdated();
+      unsubAction();
+    };
+  }, [token, agents]);
 
   const handleAddStep = () => {
     setSteps((prev) => [
@@ -83,22 +156,25 @@ export const WorkflowsView: React.FC<WorkflowsViewProps> = ({ token, t }) => {
     e.preventDefault();
     setSubmitting(true);
     setError(null);
+    setNotice(null);
     try {
       await apiRequest('/workflows', token, {
         method: 'POST',
         body: JSON.stringify({
-          name,
+          name: name.trim(),
           steps: steps.map((s) => ({
             type: 'agent_task',
             agentId: s.agentId,
-            title: s.title,
-            description: s.description,
+            title: s.title.trim(),
+            description: s.description.trim(),
           })),
         }),
       });
       setName('');
       setSteps([{ agentId: agents[0]?.id || '', title: '', description: '' }]);
+      setNotice(t.savedNotice);
       await loadData();
+      notifyWorkspaceUpdated('workflows');
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -114,6 +190,20 @@ export const WorkflowsView: React.FC<WorkflowsViewProps> = ({ token, t }) => {
         method: 'POST',
       });
       setRunOutput(res);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setRunningId(null);
+    }
+  };
+
+  const handleDeleteWorkflow = async (id: string) => {
+    setRunningId(id);
+    setError(null);
+    try {
+      await apiRequest(`/workflows/${id}`, token, { method: 'DELETE' });
+      await loadData();
+      notifyWorkspaceUpdated('workflows');
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -137,6 +227,16 @@ export const WorkflowsView: React.FC<WorkflowsViewProps> = ({ token, t }) => {
           <span>{t.refreshBtn}</span>
         </button>
       </div>
+
+      {notice && (
+        <div
+          role="status"
+          className="flex items-center gap-2 rounded-lg border border-[#00B8D4]/40 bg-[#00B8D4]/10 p-3 text-xs text-[#E0E0E0]"
+        >
+          <CheckCircle2 className="w-4 h-4 text-[#00B8D4] shrink-0" aria-hidden="true" />
+          <span>{notice}</span>
+        </div>
+      )}
 
       {error && (
         <div
@@ -272,41 +372,60 @@ export const WorkflowsView: React.FC<WorkflowsViewProps> = ({ token, t }) => {
 
         <div className="lg:col-span-6 space-y-4">
           {workflows.length === 0 ? (
-            <div className="bg-[#232327] border border-white/10 rounded-xl p-8 text-center text-sm text-[#E0E0E0]/65">
+            <div className="bg-[var(--surface)] border border-white/10 rounded-xl p-8 text-center text-sm text-[var(--text)]/65">
               {t.emptyState}
             </div>
           ) : (
             workflows.map((wf) => {
-              const parsed = JSON.parse(wf.definition) as Array<{ title: string }>;
+              let parsed: Array<{ title: string }> = [];
+              try {
+                const raw = JSON.parse(wf.definition);
+                if (Array.isArray(raw)) parsed = raw;
+              } catch {
+                parsed = [];
+              }
               return (
                 <article
                   key={wf.id}
-                  className="bg-[#232327] border border-white/10 rounded-xl p-5 flex items-center justify-between gap-4"
+                  className="bg-[var(--surface)] border border-white/10 rounded-xl p-5 flex items-center justify-between gap-4"
                 >
-                  <div>
-                    <div className="flex items-center gap-2 text-xs text-[#B39DDB]">
-                      <span className="font-mono-tabular text-[#00B8D4]">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-xs text-[var(--accent-3)]">
+                      <span className="font-mono-tabular text-[var(--accent-1)]">
                         {parsed.length} {t.stepsCount}
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span className="font-mono-tabular text-[#E0E0E0]/55">
+                      <span className="font-mono-tabular text-[var(--text)]/55">
                         {new Date(wf.created_at).toLocaleDateString()}
                       </span>
                     </div>
-                    <h2 className="font-display text-lg font-semibold text-[#E0E0E0] mt-1">
+                    <h2 className="font-display text-lg font-semibold text-[var(--text)] mt-1 truncate">
                       {wf.name}
                     </h2>
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={runningId === wf.id}
-                    onClick={() => handleRun(wf.id)}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[38px] rounded-lg bg-[#00B8D4] text-[#1A1A1D] text-xs font-semibold hover:bg-[#B39DDB] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <Play className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>{runningId === wf.id ? t.runningBtn : t.runBtn}</span>
-                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={runningId === wf.id}
+                      onClick={() => handleRun(wf.id)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[38px] rounded-lg bg-[var(--accent-1)] text-[#141417] text-xs font-semibold hover:bg-[var(--accent-3)] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{runningId === wf.id ? t.runningBtn : t.runBtn}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={runningId === wf.id}
+                      onClick={() => handleDeleteWorkflow(wf.id)}
+                      aria-label={deleteLabel}
+                      title={deleteLabel}
+                      className="inline-flex items-center justify-center p-2 min-h-[38px] rounded-lg border border-white/10 bg-[var(--bg)] text-[var(--text)]/70 hover:border-[#FF80AB] hover:text-[#FF80AB] disabled:opacity-50 transition-colors cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
                 </article>
               );
             })

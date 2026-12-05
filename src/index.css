@@ -1,6 +1,7 @@
 @import "tailwindcss";
 
-:root {
+:root,
+:root[data-theme='dark-breeze'] {
   --bg: #1A1A1D;
   --surface: #232327;
   --surface-elevated: #2A2A2E;
@@ -8,6 +9,29 @@
   --accent-1: #00B8D4;
   --accent-2: #8A003C;
   --accent-3: #B39DDB;
+  --sidebar-grad: linear-gradient(180deg, rgba(138, 0, 60, 0.42) 0%, rgba(26, 26, 29, 0.98) 46%, #1A1A1D 100%);
+}
+
+:root[data-theme='gold-port'] {
+  --bg: #141210;
+  --surface: #1E1B17;
+  --surface-elevated: #27231E;
+  --text: #F2ECE1;
+  --accent-1: #F5B731;
+  --accent-2: #9A3412;
+  --accent-3: #E0C589;
+  --sidebar-grad: linear-gradient(180deg, rgba(154, 52, 18, 0.42) 0%, rgba(20, 18, 16, 0.98) 46%, #141210 100%);
+}
+
+:root[data-theme='neon-shade'] {
+  --bg: #0D101B;
+  --surface: #15192B;
+  --surface-elevated: #1D223A;
+  --text: #E9EEFF;
+  --accent-1: #38BDF8;
+  --accent-2: #BE185D;
+  --accent-3: #C4B5FD;
+  --sidebar-grad: linear-gradient(180deg, rgba(190, 24, 93, 0.40) 0%, rgba(13, 16, 27, 0.98) 46%, #0D101B 100%);
 }
 
 @layer base {

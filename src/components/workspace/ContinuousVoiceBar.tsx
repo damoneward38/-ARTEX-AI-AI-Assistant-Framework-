@@ -52,25 +52,25 @@ export const ContinuousVoiceBar: React.FC<ContinuousVoiceBarProps> = ({
 
   const dotClass =
     status === 'listening'
-      ? 'bg-[#00B8D4] animate-pulse'
+      ? 'bg-[var(--accent-1)]'
       : status === 'speaking'
-      ? 'bg-[#FF80AB] animate-pulse'
+      ? 'bg-[#FF80AB]'
       : status === 'processing'
-      ? 'bg-[#B39DDB] animate-pulse'
+      ? 'bg-[var(--accent-3)]'
       : status === 'paused'
       ? 'bg-[#F59E0B]'
-      : 'bg-[#E0E0E0]/35';
+      : 'bg-[var(--text)]/35';
 
   return (
-    <div className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-white/10 bg-[#232327]/75 p-1">
+    <div className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-white/10 bg-[var(--surface)]/80 p-1">
       <button
         type="button"
         disabled={isActive}
         onClick={onStart}
-        className={`inline-flex items-center gap-1.5 px-2.5 py-1 min-h-[30px] rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+        className={`inline-flex items-center gap-1.5 px-2.5 py-1 min-h-[30px] rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
           isActive
-            ? 'bg-[#00B8D4]/15 text-[#00B8D4]/70 cursor-default'
-            : 'bg-[#00B8D4]/15 text-[#00B8D4] hover:bg-[#00B8D4] hover:text-[#1A1A1D] cursor-pointer'
+            ? 'bg-[var(--accent-1)]/15 text-[var(--accent-1)]/70 cursor-default'
+            : 'bg-[var(--accent-1)]/15 text-[var(--accent-1)] hover:bg-[var(--accent-1)] hover:text-[#141417] cursor-pointer'
         }`}
       >
         <Mic className="w-3.5 h-3.5" aria-hidden="true" />
@@ -81,16 +81,16 @@ export const ContinuousVoiceBar: React.FC<ContinuousVoiceBarProps> = ({
         type="button"
         disabled={!isActive}
         onClick={onTogglePause}
-        className="inline-flex items-center gap-1.5 px-2.5 py-1 min-h-[30px] rounded-md border border-white/10 bg-[#1A1A1D] text-xs font-medium text-[#E0E0E0] hover:border-[#00B8D4] hover:text-[#00B8D4] disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap cursor-pointer"
+        className="inline-flex items-center gap-1.5 px-2.5 py-1 min-h-[30px] rounded-md border border-white/10 bg-[var(--bg)] text-xs font-medium text-[var(--text)] hover:border-[var(--accent-1)] hover:text-[var(--accent-1)] disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0 cursor-pointer"
       >
         {isPaused ? (
           <>
-            <Play className="w-3 h-3 text-[#00B8D4]" aria-hidden="true" />
+            <Play className="w-3 h-3 text-[var(--accent-1)]" aria-hidden="true" />
             <span>{t.resumeVoice}</span>
           </>
         ) : (
           <>
-            <Pause className="w-3 h-3 text-[#B39DDB]" aria-hidden="true" />
+            <Pause className="w-3 h-3 text-[var(--accent-3)]" aria-hidden="true" />
             <span>{t.pauseVoice}</span>
           </>
         )}
@@ -100,7 +100,7 @@ export const ContinuousVoiceBar: React.FC<ContinuousVoiceBarProps> = ({
         type="button"
         disabled={!isActive}
         onClick={onStop}
-        className="inline-flex items-center gap-1.5 px-2.5 py-1 min-h-[30px] rounded-md border border-white/10 bg-[#1A1A1D] text-xs font-medium text-[#E0E0E0] hover:border-[#8A003C] hover:text-[#FF80AB] disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap cursor-pointer"
+        className="inline-flex items-center gap-1.5 px-2.5 py-1 min-h-[30px] rounded-md border border-white/10 bg-[var(--bg)] text-xs font-medium text-[var(--text)] hover:border-[var(--accent-2)] hover:text-[#FF80AB] disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0 cursor-pointer"
       >
         <Square className="w-3 h-3 text-[#FF80AB]" aria-hidden="true" />
         <span>{t.stopVoice}</span>
@@ -108,7 +108,7 @@ export const ContinuousVoiceBar: React.FC<ContinuousVoiceBarProps> = ({
 
       <div
         aria-live="polite"
-        className="inline-flex items-center gap-2 px-2 text-xs text-[#E0E0E0]/85 whitespace-nowrap"
+        className="inline-flex items-center gap-2 px-2 text-xs text-[var(--text)]/85 whitespace-nowrap"
       >
         {isActive && !isPaused ? (
           <span
@@ -119,7 +119,7 @@ export const ContinuousVoiceBar: React.FC<ContinuousVoiceBarProps> = ({
               <span
                 key={idx}
                 className={`w-0.5 rounded-full transition-all duration-75 ${
-                  micLevel > 0.08 ? 'bg-[#00B8D4]' : 'bg-[#00B8D4]/40'
+                  micLevel > 0.08 ? 'bg-[var(--accent-1)]' : 'bg-[var(--accent-1)]/40'
                 } ${levelHeightClass(micLevel, factor)}`}
               />
             ))}
@@ -129,7 +129,7 @@ export const ContinuousVoiceBar: React.FC<ContinuousVoiceBarProps> = ({
         )}
         <span>{statusLabel}</span>
         {interimTranscript && (
-          <span className="text-[#00B8D4] italic max-w-[160px] truncate">
+          <span className="text-[var(--accent-1)] italic max-w-[160px] truncate">
             {interimTranscript}
           </span>
         )}

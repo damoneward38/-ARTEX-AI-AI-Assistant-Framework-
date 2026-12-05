@@ -60,11 +60,16 @@ interface UseVoiceControlsOptions {
   locale: 'en' | 'he';
 }
 
-// Natural human pause & long-speech tolerances for continuous 24h conversation
-const VAD_SILENCE_COMMIT_MS = 2600;
+export type VoiceControls = ReturnType<typeof useVoiceControls>;
+
+// Responsive human pause tolerances with long-speech capacity for continuous 24h conversation
+const VAD_SILENCE_COMMIT_MS = 950;
 const VAD_MAX_UTTERANCE_MS = 120_000;
-const SPEECH_REC_DEBOUNCE_MS = 2000;
-const POST_SPEECH_ECHO_GUARD_MS = 500;
+const SPEECH_REC_DEBOUNCE_MS = 450;
+const SPEECH_REC_INTERIM_EXTEND_MS = 850;
+const POST_SPEECH_ECHO_GUARD_MS = 250;
+const TTS_SINGLE_CHUNK_MAX_CHARS = 420;
+const TTS_FIRST_CHUNK_MAX_CHARS = 240;
 const TTS_CHUNK_MAX_CHARS = 520;
 const TTS_CHUNK_MIN_MERGE_CHARS = 90;
 const MAX_TTS_TOTAL_CHARS = 12_000;
@@ -148,13 +153,14 @@ function cleanTextForChunking(input: string): string {
 }
 
 /**
- * Splits long AI responses on sentence/clause boundaries and merges tiny fragments
- * so Gemini TTS never receives punctuation-only snippets or clips mid-sentence.
+ * Splits long AI responses on sentence/clause boundaries. Keeps everyday replies
+ * (<= 420 chars) in a single TTS request to preserve quota, while breaking very long
+ * replies with a compact first chunk (<= 240 chars) for fast first-audio start.
  */
 function splitTextIntoSpeechChunks(rawText: string): string[] {
   const cleaned = cleanTextForChunking(rawText);
   if (!cleaned || !/[\p{L}\p{N}]/u.test(cleaned)) return [];
-  if (cleaned.length <= TTS_CHUNK_MAX_CHARS) return [cleaned];
+  if (cleaned.length <= TTS_SINGLE_CHUNK_MAX_CHARS) return [cleaned];
 
   const sentences = cleaned.match(/[^.!?׃\n]+[.!?׃\n]*\s*/g) || [cleaned];
   const rawChunks: string[] = [];
@@ -164,17 +170,21 @@ function splitTextIntoSpeechChunks(rawText: string): string[] {
     const sentence = rawSentence.trim();
     if (!sentence || !/[\p{L}\p{N}]/u.test(sentence)) continue;
 
-    if (current && current.length + sentence.length + 1 > TTS_CHUNK_MAX_CHARS) {
+    const chunkLimit = rawChunks.length === 0 ? TTS_FIRST_CHUNK_MAX_CHARS : TTS_CHUNK_MAX_CHARS;
+
+    if (current && current.length + sentence.length + 1 > chunkLimit) {
       rawChunks.push(current.trim());
       current = '';
     }
 
-    if (sentence.length <= TTS_CHUNK_MAX_CHARS) {
+    const activeLimit = rawChunks.length === 0 ? TTS_FIRST_CHUNK_MAX_CHARS : TTS_CHUNK_MAX_CHARS;
+    if (sentence.length <= activeLimit) {
       current = current ? `${current} ${sentence}` : sentence;
     } else {
       const words = sentence.split(/\s+/);
       for (const word of words) {
-        if (current && current.length + word.length + 1 > TTS_CHUNK_MAX_CHARS) {
+        const wordLimit = rawChunks.length === 0 ? TTS_FIRST_CHUNK_MAX_CHARS : TTS_CHUNK_MAX_CHARS;
+        if (current && current.length + word.length + 1 > wordLimit) {
           rawChunks.push(current.trim());
           current = word;
         } else {
@@ -182,17 +192,24 @@ function splitTextIntoSpeechChunks(rawText: string): string[] {
         }
       }
     }
+
+    // Flush chunk 0 immediately once it reaches a clean sentence >= 35 chars so TTS begins ASAP
+    if (rawChunks.length === 0 && current.length >= 35 && /[.!?׃]$/.test(current)) {
+      rawChunks.push(current.trim());
+      current = '';
+    }
   }
 
   if (current.trim()) {
     rawChunks.push(current.trim());
   }
 
-  // Merge any short trailing/orphan chunk (< 90 chars) with its neighbor if possible
+  // Merge any short trailing/orphan chunk (< 90 chars) with its neighbor, preserving compact chunk 0
   const merged: string[] = [];
-  for (const chunk of rawChunks) {
+  for (let i = 0; i < rawChunks.length; i++) {
+    const chunk = rawChunks[i];
     if (
-      merged.length > 0 &&
+      merged.length > 1 &&
       chunk.length < TTS_CHUNK_MIN_MERGE_CHARS &&
       merged[merged.length - 1].length + chunk.length + 1 <= TTS_CHUNK_MAX_CHARS + 120
     ) {
@@ -205,7 +222,25 @@ function splitTextIntoSpeechChunks(rawText: string): string[] {
   return merged.filter((c) => /[\p{L}\p{N}]/u.test(c));
 }
 
-function speakViaBrowserSynthesis(text: string, locale: 'en' | 'he'): Promise<void> {
+function pickBrowserVoice(locale: 'en' | 'he'): SpeechSynthesisVoice | null {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
+  const voices = window.speechSynthesis.getVoices();
+  if (!voices.length) return null;
+  const prefix = locale === 'he' ? 'he' : 'en';
+  const matching = voices.filter((v) => v.lang.toLowerCase().startsWith(prefix));
+  if (!matching.length) return null;
+  return (
+    matching.find((v) => /google|natural|aria|jenny|guy|samantha/i.test(v.name)) ||
+    matching.find((v) => v.localService) ||
+    matching[0]
+  );
+}
+
+function speakViaBrowserSynthesis(
+  text: string,
+  locale: 'en' | 'he',
+  isCancelled?: () => boolean
+): Promise<void> {
   return new Promise((resolve) => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
       resolve();
@@ -213,18 +248,52 @@ function speakViaBrowserSynthesis(text: string, locale: 'en' | 'he'): Promise<vo
     }
     try {
       window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.lang = locale === 'he' ? 'he-IL' : 'en-US';
-      const safetyTimer = window.setTimeout(resolve, CHUNK_PLAYBACK_TIMEOUT_MS);
-      utterance.onend = () => {
-        window.clearTimeout(safetyTimer);
+      window.speechSynthesis.resume?.();
+
+      const segments: string[] = [];
+      const sentences = text.match(/[^.!?׃\n]+[.!?׃\n]*\s*/g) || [text];
+      let cur = '';
+      for (const s of sentences) {
+        const clean = s.trim();
+        if (!clean) continue;
+        if (cur && cur.length + clean.length + 1 > 200) {
+          segments.push(cur);
+          cur = clean;
+        } else {
+          cur = cur ? `${cur} ${clean}` : clean;
+        }
+      }
+      if (cur) segments.push(cur);
+      if (segments.length === 0) {
         resolve();
+        return;
+      }
+
+      const chosenVoice = pickBrowserVoice(locale);
+      let idx = 0;
+
+      const speakNext = () => {
+        if (isCancelled?.() || idx >= segments.length) {
+          resolve();
+          return;
+        }
+        const segment = segments[idx++];
+        const utterance = new SpeechSynthesisUtterance(segment);
+        utterance.lang = locale === 'he' ? 'he-IL' : 'en-US';
+        if (chosenVoice) utterance.voice = chosenVoice;
+        const safetyTimer = window.setTimeout(speakNext, Math.min(CHUNK_PLAYBACK_TIMEOUT_MS, 25_000));
+        utterance.onend = () => {
+          window.clearTimeout(safetyTimer);
+          speakNext();
+        };
+        utterance.onerror = () => {
+          window.clearTimeout(safetyTimer);
+          speakNext();
+        };
+        window.speechSynthesis.speak(utterance);
       };
-      utterance.onerror = () => {
-        window.clearTimeout(safetyTimer);
-        resolve();
-      };
-      window.speechSynthesis.speak(utterance);
+
+      speakNext();
     } catch {
       resolve();
     }
@@ -253,12 +322,21 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
   const [micLevel, setMicLevel] = useState(0);
   const [interimTranscript, setInterimTranscript] = useState('');
 
-  // Single-turn refs
+  // Single-turn dictation & push-to-talk refs
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
   const onTranscriptCallbackRef = useRef<((text: string) => void) | null>(null);
+  const singleTurnActiveRef = useRef(false);
+  const singleTurnSkipTranscribeRef = useRef(false);
+  const dictationRecRef = useRef<BrowserSpeechRecognition | null>(null);
+  const dictationRestartTimerRef = useRef<number | null>(null);
+  const dictationFinalPartsRef = useRef<string[]>([]);
+  const dictationInterimRef = useRef('');
+  const dictationCapturedAnyRef = useRef(false);
+  const dictationErroredRef = useRef(false);
+  const dictationLastEmittedRef = useRef('');
 
   // Unlocked audio playback refs (persists across 24h session without autoplay blocking)
   const playbackAudioCtxRef = useRef<AudioContext | null>(null);
@@ -269,6 +347,7 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
   const lastSpokenNormalizedRef = useRef('');
   const lastSpokenAtRef = useRef(0);
   const speechTokenRef = useRef(0);
+  const ttsServerBypassUntilRef = useRef(0);
 
   // Continuous voice loop refs
   const continuousActiveRef = useRef(false);
@@ -355,7 +434,27 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
     }
   }, []);
 
+  const stopSingleTurnRecognition = useCallback(() => {
+    if (dictationRestartTimerRef.current !== null) {
+      window.clearTimeout(dictationRestartTimerRef.current);
+      dictationRestartTimerRef.current = null;
+    }
+    if (dictationRecRef.current) {
+      try {
+        dictationRecRef.current.onstart = null;
+        dictationRecRef.current.onend = null;
+        dictationRecRef.current.onerror = null;
+        dictationRecRef.current.onresult = null;
+        dictationRecRef.current.stop();
+      } catch {
+        // Ignore already-stopped recognition
+      }
+      dictationRecRef.current = null;
+    }
+  }, []);
+
   const cleanupSingleTurnRecording = useCallback(() => {
+    stopSingleTurnRecognition();
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
@@ -367,7 +466,12 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
       mediaStreamRef.current = null;
     }
     mediaRecorderRef.current = null;
-  }, []);
+    dictationFinalPartsRef.current = [];
+    dictationInterimRef.current = '';
+    dictationCapturedAnyRef.current = false;
+    dictationErroredRef.current = false;
+    dictationLastEmittedRef.current = '';
+  }, [stopSingleTurnRecognition]);
 
   const clearSpeechDebounce = useCallback(() => {
     if (speechDebounceTimerRef.current !== null) {
@@ -588,7 +692,7 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
           vadSpeakingRef.current = false;
           vadRecordingStartedAtMsRef.current = 0;
 
-          const recDeliveredRecently = Date.now() - lastFinalSpeechRecAtRef.current < 3200;
+          const recDeliveredRecently = Date.now() - lastFinalSpeechRecAtRef.current < 1800;
 
           if (
             discarded ||
@@ -754,7 +858,7 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
     recognition.interimResults = true;
     recognition.lang = localeRef.current === 'he' ? 'he-IL' : 'en-US';
 
-    const scheduleFlushSpeechBuffer = () => {
+    const scheduleFlushSpeechBuffer = (delayMs = SPEECH_REC_DEBOUNCE_MS) => {
       if (speechDebounceTimerRef.current !== null) {
         window.clearTimeout(speechDebounceTimerRef.current);
       }
@@ -775,7 +879,7 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
           }
         }
         handleRecognizedUtterance(combined);
-      }, SPEECH_REC_DEBOUNCE_MS);
+      }, delayMs);
     };
 
     recognition.onstart = () => {
@@ -809,7 +913,7 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
       if (trimmedInterim) {
         setInterimTranscript(trimmedInterim);
         if (pendingSpeechPartsRef.current.length > 0) {
-          scheduleFlushSpeechBuffer();
+          scheduleFlushSpeechBuffer(SPEECH_REC_INTERIM_EXTEND_MS);
         }
       }
 
@@ -818,7 +922,7 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
 
       pendingSpeechPartsRef.current.push(finalTranscript);
       setInterimTranscript(pendingSpeechPartsRef.current.join(' '));
-      scheduleFlushSpeechBuffer();
+      scheduleFlushSpeechBuffer(SPEECH_REC_DEBOUNCE_MS);
     };
 
     recognition.onerror = (event: BrowserSpeechRecognitionErrorEvent) => {
@@ -1067,7 +1171,88 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
     };
   }, [cleanupSingleTurnRecording, stopContinuousCapture, stopSpeaking]);
 
-  // Single-turn Mic recording (manual push-to-talk button in bottom composer)
+  const startSingleTurnSpeechRecognition = useCallback(() => {
+    if (!singleTurnActiveRef.current || dictationErroredRef.current) return;
+    const SpeechRecognitionCtor = getSpeechRecognitionCtor();
+    if (!SpeechRecognitionCtor || dictationRecRef.current) return;
+
+    const recognition = new SpeechRecognitionCtor();
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.lang = localeRef.current === 'he' ? 'he-IL' : 'en-US';
+
+    recognition.onresult = (event: BrowserSpeechRecognitionEvent) => {
+      if (!singleTurnActiveRef.current) return;
+      let finalPiece = '';
+      let interimPiece = '';
+
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const result = event.results[i];
+        const text = result?.[0]?.transcript || '';
+        if (!text) continue;
+        if (result.isFinal) {
+          finalPiece += `${text} `;
+        } else {
+          interimPiece += `${text} `;
+        }
+      }
+
+      if (finalPiece.trim()) {
+        dictationFinalPartsRef.current.push(finalPiece.trim());
+      }
+      dictationInterimRef.current = interimPiece.trim();
+
+      const combined = [
+        ...dictationFinalPartsRef.current,
+        dictationInterimRef.current,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+
+      if (combined) {
+        dictationCapturedAnyRef.current = true;
+        dictationLastEmittedRef.current = combined;
+        onTranscriptCallbackRef.current?.(combined);
+      }
+    };
+
+    recognition.onerror = (event: BrowserSpeechRecognitionErrorEvent) => {
+      if (
+        event.error === 'network' ||
+        event.error === 'service-not-allowed' ||
+        event.error === 'language-not-supported' ||
+        event.error === 'not-allowed'
+      ) {
+        dictationErroredRef.current = true;
+        stopSingleTurnRecognition();
+      }
+    };
+
+    recognition.onend = () => {
+      dictationRecRef.current = null;
+      if (dictationInterimRef.current) {
+        dictationFinalPartsRef.current.push(dictationInterimRef.current);
+        dictationInterimRef.current = '';
+      }
+      if (singleTurnActiveRef.current && !dictationErroredRef.current) {
+        dictationRestartTimerRef.current = window.setTimeout(() => {
+          dictationRestartTimerRef.current = null;
+          startSingleTurnSpeechRecognition();
+        }, 180);
+      }
+    };
+
+    dictationRecRef.current = recognition;
+    try {
+      recognition.start();
+    } catch {
+      dictationRecRef.current = null;
+      dictationErroredRef.current = true;
+    }
+  }, [stopSingleTurnRecognition]);
+
+  // Single-turn Mic dictation into the text input box (manual Speak button in bottom composer)
   const startRecording = useCallback(
     async (onTranscript: (text: string) => void) => {
       setVoiceError(null);
@@ -1090,7 +1275,20 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
       try {
         stopSpeaking();
         onTranscriptCallbackRef.current = onTranscript;
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        singleTurnActiveRef.current = true;
+        singleTurnSkipTranscribeRef.current = false;
+        dictationFinalPartsRef.current = [];
+        dictationInterimRef.current = '';
+        dictationCapturedAnyRef.current = false;
+        dictationErroredRef.current = false;
+
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
         mediaStreamRef.current = stream;
 
         const preferredMime = pickSupportedRecorderMime();
@@ -1108,9 +1306,34 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
         recorder.onstop = async () => {
           const mime = recorder.mimeType || preferredMime || 'audio/webm';
           const blob = new Blob(audioChunksRef.current, { type: mime });
+          const skipTranscribe = singleTurnSkipTranscribeRef.current;
+          const hadLiveDictation =
+            dictationCapturedAnyRef.current && !dictationErroredRef.current;
+          const liveDictatedText = [
+            ...dictationFinalPartsRef.current,
+            dictationInterimRef.current,
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .trim();
+          const lastEmitted = dictationLastEmittedRef.current;
+
+          singleTurnActiveRef.current = false;
+          singleTurnSkipTranscribeRef.current = false;
           cleanupSingleTurnRecording();
           setIsRecording(false);
           setRecordingSeconds(0);
+
+          if (skipTranscribe) {
+            return;
+          }
+
+          if (hadLiveDictation && liveDictatedText) {
+            if (liveDictatedText !== lastEmitted) {
+              onTranscriptCallbackRef.current?.(liveDictatedText);
+            }
+            return;
+          }
 
           if (blob.size < 256) {
             return;
@@ -1119,7 +1342,12 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
           setIsTranscribing(true);
           try {
             const base64Audio = await blobToBase64(blob);
-            const { transcript } = await transcribeAudio(token, base64Audio, mime, locale);
+            const { transcript } = await transcribeAudio(
+              tokenRef.current,
+              base64Audio,
+              mime,
+              localeRef.current
+            );
             if (transcript.trim() && onTranscriptCallbackRef.current) {
               onTranscriptCallbackRef.current(transcript.trim());
             }
@@ -1137,7 +1365,11 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
         timerRef.current = window.setInterval(() => {
           setRecordingSeconds((s) => s + 1);
         }, 1000);
+
+        startSingleTurnSpeechRecognition();
       } catch (err) {
+        singleTurnActiveRef.current = false;
+        singleTurnSkipTranscribeRef.current = false;
         cleanupSingleTurnRecording();
         setIsRecording(false);
         setVoiceError(
@@ -1153,22 +1385,31 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
       isRecording,
       isTranscribing,
       locale,
+      startSingleTurnSpeechRecognition,
       stopContinuous,
       stopSpeaking,
-      token,
       unlockAudioPlayback,
     ]
   );
 
-  const stopRecording = useCallback(() => {
-    const rec = mediaRecorderRef.current;
-    if (rec && rec.state !== 'inactive') {
-      rec.stop();
-    } else {
-      cleanupSingleTurnRecording();
-      setIsRecording(false);
-    }
-  }, [cleanupSingleTurnRecording]);
+  const stopRecording = useCallback(
+    (options?: { skipTranscribe?: boolean }) => {
+      singleTurnActiveRef.current = false;
+      if (options?.skipTranscribe) {
+        singleTurnSkipTranscribeRef.current = true;
+      }
+      stopSingleTurnRecognition();
+      const rec = mediaRecorderRef.current;
+      if (rec && rec.state !== 'inactive') {
+        rec.stop();
+      } else {
+        cleanupSingleTurnRecording();
+        setIsRecording(false);
+        setRecordingSeconds(0);
+      }
+    },
+    [cleanupSingleTurnRecording, stopSingleTurnRecognition]
+  );
 
   const playSynthesizedChunk = useCallback(
     async (
@@ -1286,15 +1527,33 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
       lastSpokenAtRef.current = Date.now();
 
       type SynthResult = {
-        audioBase64: string;
-        mimeType: string;
+        audioBase64: string | null;
+        mimeType: string | null;
         voiceName: VoiceName;
+        fallback?: 'browser';
+        retryAfterMs?: number;
       } | null;
 
-      const safeSynthesize = (chunk: string): Promise<SynthResult> =>
-        synthesizeSpeech(tokenRef.current, chunk, voiceName, localeRef.current).catch(
-          () => null
-        );
+      const safeSynthesize = async (chunk: string): Promise<SynthResult> => {
+        if (Date.now() < ttsServerBypassUntilRef.current) {
+          return {
+            audioBase64: null,
+            mimeType: null,
+            voiceName,
+            fallback: 'browser',
+          };
+        }
+        try {
+          const res = await synthesizeSpeech(tokenRef.current, chunk, voiceName, localeRef.current);
+          if (!res.audioBase64 || res.fallback === 'browser') {
+            const waitMs = Math.min(res.retryAfterMs || 600_000, 3_600_000);
+            ttsServerBypassUntilRef.current = Date.now() + waitMs;
+          }
+          return res;
+        } catch {
+          return null;
+        }
+      };
 
       let nextPromise: Promise<SynthResult> | null = safeSynthesize(chunks[0]);
 
@@ -1319,7 +1578,7 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
             setSynthesizingId(null);
           }
 
-          if (synthResult && synthResult.audioBase64) {
+          if (synthResult && synthResult.audioBase64 && synthResult.mimeType) {
             await playSynthesizedChunk(
               synthResult.audioBase64,
               synthResult.mimeType,
@@ -1327,8 +1586,12 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
               currentSpeechToken
             );
           } else {
-            // If server TTS failed for this chunk, speak via browser speechSynthesis instead of going silent
-            await speakViaBrowserSynthesis(chunks[idx], localeRef.current);
+            // Smooth browser speechSynthesis fallback when cloud TTS free-tier quota is exhausted
+            await speakViaBrowserSynthesis(
+              chunks[idx],
+              localeRef.current,
+              () => currentSpeechToken !== speechTokenRef.current
+            );
           }
         }
       } finally {

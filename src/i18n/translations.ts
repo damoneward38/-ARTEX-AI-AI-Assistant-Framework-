@@ -8,6 +8,7 @@ export type WorkspaceTab =
   | 'council'
   | 'memory'
   | 'workflows'
+  | 'business'
   | 'pricing'
   | 'admin'
   | 'spectacle';
@@ -21,6 +22,8 @@ export type PlanId =
   | 'white-label';
 
 export type MaterialFinish = 'teal-glass' | 'burgundy-metal' | 'lavender-grid';
+
+export type ThemeId = 'dark-breeze' | 'gold-port' | 'neon-shade';
 
 export interface CubeFaceContent {
   id: 'front' | 'back' | 'right' | 'left' | 'top' | 'bottom';
@@ -42,6 +45,12 @@ export interface TranslationBundle {
   statusNotConnected: string;
   statusAuthenticated: string;
   signOut: string;
+  themes: {
+    label: string;
+    'dark-breeze': string;
+    'gold-port': string;
+    'neon-shade': string;
+  };
   nav: Record<WorkspaceTab, string>;
   auth: {
     eyebrow: string;
@@ -60,6 +69,10 @@ export interface TranslationBundle {
     signingInBtn: string;
     switchToLogin: string;
     switchToRegister: string;
+    googleSignInBtn: string;
+    googleSigningInBtn: string;
+    googleSyncHint: string;
+    orDivider: string;
   };
   spectacle: {
     dragHint: string;
@@ -124,6 +137,11 @@ export interface TranslationBundle {
     youLabel: string;
     assistantLabel: string;
     focusPaneHint: string;
+    savedChatsBtn: string;
+    noSavedChats: string;
+    closeBtn: string;
+    searchPluginsPlaceholder: string;
+    allCategoriesLabel: string;
   };
   voice: {
     micStart: string;
@@ -166,6 +184,14 @@ export interface TranslationBundle {
     disabledLabel: string;
     toggleEnable: string;
     toggleDisable: string;
+    editBtn: string;
+    saveChangesBtn: string;
+    deleteBtn: string;
+    cancelBtn: string;
+    savedNotice: string;
+    searchPluginsPlaceholder: string;
+    allCategoriesLabel: string;
+    clearPluginsBtn: string;
   };
   tasks: {
     title: string;
@@ -185,6 +211,7 @@ export interface TranslationBundle {
     statusLabels: Record<string, string>;
     resultLabel: string;
     errorLabel: string;
+    savedNotice: string;
   };
   council: {
     title: string;
@@ -215,6 +242,7 @@ export interface TranslationBundle {
     clearSearchBtn: string;
     emptyState: string;
     deleteBtn: string;
+    savedNotice: string;
   };
   workflows: {
     title: string;
@@ -233,6 +261,7 @@ export interface TranslationBundle {
     emptyState: string;
     stepsCount: string;
     lastRunTitle: string;
+    savedNotice: string;
   };
   admin: {
     title: string;
@@ -260,6 +289,67 @@ export interface TranslationBundle {
     noAudit: string;
     billingBtn: string;
     billingNote: string;
+    brandVoiceTitle: string;
+    brandVoiceDesc: string;
+    brandVoicePlaceholder: string;
+    brandVoiceSaveBtn: string;
+    brandVoiceSavingBtn: string;
+    brandVoiceSaved: string;
+    exportCsvBtn: string;
+    exportJsonBtn: string;
+    estTokensCol: string;
+    copyKeyBtn: string;
+    copiedKeyLabel: string;
+    taskBreakdownLabel: string;
+    cloudSyncTitle: string;
+    cloudSyncDesc: string;
+    syncNowBtn: string;
+    syncingLabel: string;
+    syncedLabel: string;
+    notConnectedCloudLabel: string;
+    connectGoogleBtn: string;
+    exportBackupBtn: string;
+    importBackupBtn: string;
+    restoredNotice: string;
+    connectedAsLabel: string;
+    offlineBackupHint: string;
+    tasksLabel: string;
+    chatsLabel: string;
+    docsLabel: string;
+  };
+  templates: {
+    toggleBtn: string;
+    heading: string;
+    items: Array<{
+      id: string;
+      label: string;
+      prompt: string;
+    }>;
+  };
+  portal: {
+    navFeatures: string;
+    navArchitecture: string;
+    whyHeading: string;
+    whySubtitle: string;
+    whyItems: Array<{ title: string; impact: string }>;
+    featuresHeading: string;
+    featuresSubtitle: string;
+    featureCategories: Array<{
+      num: string;
+      category: string;
+      items: Array<{ name: string; desc: string }>;
+    }>;
+    architectureHeading: string;
+    architectureSubtitle: string;
+    architectureCards: Array<{
+      domain: string;
+      summary: string;
+      guarantee: string;
+      scope: string;
+    }>;
+  };
+  common: {
+    deleteBtn: string;
   };
   pricing: {
     title: string;
@@ -333,6 +423,12 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
     statusNotConnected: 'Not connected',
     statusAuthenticated: 'Authenticated',
     signOut: 'Sign out',
+    themes: {
+      label: 'Theme',
+      'dark-breeze': 'Dark Breeze',
+      'gold-port': 'Gold Port',
+      'neon-shade': 'Neon Shade',
+    },
     nav: {
       work: 'Live Work',
       chat: 'AI Chat',
@@ -341,6 +437,7 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
       council: 'Council',
       memory: 'Knowledge',
       workflows: 'Workflows',
+      business: 'Business & CRM',
       pricing: 'Pricing',
       admin: 'Admin',
       spectacle: '3D Core',
@@ -363,6 +460,11 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
       signingInBtn: 'Signing in...',
       switchToLogin: 'Already have an account? Sign in',
       switchToRegister: 'New organization? Create an account',
+      googleSignInBtn: 'Continue with Google (Cloud Sync & Backup)',
+      googleSigningInBtn: 'Connecting Google account...',
+      googleSyncHint:
+        'Signing in with Google automatically backs up your bots, workflows, knowledge, files, and chats to Firestore across restarts.',
+      orDivider: 'or use organization email & password',
     },
     spectacle: {
       dragHint: 'Drag freely to orbit or click a face',
@@ -464,7 +566,7 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
     },
     work: {
       title: 'Live Work Canvas',
-      subtitle: 'Open real-time execution canvas with 10 connected plugins and split conversation panes.',
+      subtitle: 'Open real-time execution canvas with 43 connected plugins and split conversation panes.',
       singlePaneBtn: 'Single View',
       splitPaneBtn: 'Split Conversation',
       paneLabelPrimary: 'Workspace A',
@@ -486,7 +588,7 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
       openCanvasTitle: 'Open Execution Canvas',
       openCanvasSubtitle:
         'Attach source files, API specs, logs, or PDFs below and watch every connected plugin stage stream live results.',
-      connectedPluginsHeading: 'Connected TypeScript Plugins',
+      connectedPluginsHeading: '43 Connected TypeScript Plugins',
       attachedDocsHeading: 'Attached Documents',
       liveStagesHeading: 'Real-Time Pipeline Execution',
       stagePending: 'Queued',
@@ -496,6 +598,11 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
       youLabel: 'You',
       assistantLabel: 'ARTEX Pipeline',
       focusPaneHint: 'Click either pane to direct the bottom chat bar',
+      savedChatsBtn: 'Saved Chats',
+      noSavedChats: 'No saved chats yet.',
+      closeBtn: 'Close',
+      searchPluginsPlaceholder: 'Search 43 plugins by name, ID, or capability...',
+      allCategoriesLabel: 'All Categories',
     },
     voice: {
       micStart: 'Speak',
@@ -538,6 +645,14 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
       disabledLabel: 'Paused',
       toggleEnable: 'Enable',
       toggleDisable: 'Pause',
+      editBtn: 'Edit',
+      saveChangesBtn: 'Save Changes',
+      deleteBtn: 'Delete',
+      cancelBtn: 'Cancel',
+      savedNotice: 'Agent saved permanently.',
+      searchPluginsPlaceholder: 'Filter 43 plugins...',
+      allCategoriesLabel: 'All Categories',
+      clearPluginsBtn: 'Clear',
     },
     tasks: {
       title: 'Task Manager',
@@ -562,6 +677,7 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
       },
       resultLabel: 'Result',
       errorLabel: 'Error',
+      savedNotice: 'Task saved.',
     },
     council: {
       title: 'Agent Council',
@@ -592,6 +708,7 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
       clearSearchBtn: 'Clear',
       emptyState: 'No matching knowledge entries found.',
       deleteBtn: 'Delete',
+      savedNotice: 'Knowledge entry saved.',
     },
     workflows: {
       title: 'Workflow Builder',
@@ -610,6 +727,7 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
       emptyState: 'No workflows defined yet.',
       stepsCount: 'steps',
       lastRunTitle: 'Latest Workflow Run Output',
+      savedNotice: 'Workflow saved.',
     },
     admin: {
       title: 'Administration & Telemetry',
@@ -637,6 +755,163 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
       noAudit: 'No audit events recorded yet.',
       billingBtn: 'Manage Subscription',
       billingNote: 'Requires Stripe configuration on server',
+      brandVoiceTitle: 'Organization Brand Voice & Guidelines',
+      brandVoiceDesc: 'Injected into every chat and pipeline response across your workspace.',
+      brandVoicePlaceholder: 'Example: Reply concisely, avoid filler, cite concrete data, and keep tone formal.',
+      brandVoiceSaveBtn: 'Save Guidelines',
+      brandVoiceSavingBtn: 'Saving...',
+      brandVoiceSaved: 'Brand guidelines saved for your organization.',
+      exportCsvBtn: 'Export CSV',
+      exportJsonBtn: 'Export JSON',
+      estTokensCol: 'Est. Tokens',
+      copyKeyBtn: 'Copy Key',
+      copiedKeyLabel: 'Copied',
+      taskBreakdownLabel: 'Task Status Breakdown',
+      cloudSyncTitle: 'Cloud Sync & Workspace Backup',
+      cloudSyncDesc:
+        'Two-way Firestore sync preserves your agents, workflows, knowledge base, documents, and conversations automatically across container restarts.',
+      syncNowBtn: 'Sync & Save Snapshot',
+      syncingLabel: 'Syncing...',
+      syncedLabel: 'Cloud Synced',
+      notConnectedCloudLabel: 'Google Sync Not Linked',
+      connectGoogleBtn: 'Connect Google Backup',
+      exportBackupBtn: 'Download Full Backup (.json)',
+      importBackupBtn: 'Restore Backup (.json)',
+      restoredNotice: 'Workspace backup restored cleanly.',
+      connectedAsLabel: 'Synced account',
+      offlineBackupHint:
+        'Connect Google above to enable automatic Firestore cloud sync, or export/restore a full JSON backup anytime.',
+      tasksLabel: 'Tasks',
+      chatsLabel: 'Chats',
+      docsLabel: 'Documents',
+    },
+    templates: {
+      toggleBtn: 'Smart Templates',
+      heading: 'One-Click Productivity Templates',
+      items: [
+        {
+          id: 'email',
+          label: 'Email Reply',
+          prompt: 'Draft a clear, structured email reply matching our organization brand voice. Key points to cover: ',
+        },
+        {
+          id: 'meeting',
+          label: 'Meeting Notes',
+          prompt: 'Convert these raw meeting notes into structured decisions, owners, risks, and dated action items:\n\n',
+        },
+        {
+          id: 'plan',
+          label: 'Project Plan',
+          prompt: 'Create a phased project execution plan with milestones, dependencies, and owners for: ',
+        },
+        {
+          id: 'summarize',
+          label: '2-Second Summary',
+          prompt: 'Summarize the attached document or text below into concise executive bullets, verified facts, and open questions:\n\n',
+        },
+        {
+          id: 'sentiment',
+          label: 'Sentiment & Intent',
+          prompt: 'Analyze sentiment, urgency, primary intent, and recommended follow-up action for this conversation:\n\n',
+        },
+      ],
+    },
+    portal: {
+      navFeatures: 'Capabilities',
+      navArchitecture: 'Architecture',
+      whyHeading: '01. Why ARTEX AI Matters',
+      whySubtitle: 'One workspace uniting context memory, organization tone, modular plugins, and tenant isolation.',
+      whyItems: [
+        {
+          title: 'Context-Aware Multi-Turn Memory',
+          impact: 'Keeps the active conversation history and FTS5 organization memory in sync so replies stay grounded.',
+        },
+        {
+          title: 'Consistent Organization Brand Voice',
+          impact: 'Store your tone and formatting guidelines once; every model and pipeline applies them automatically.',
+        },
+        {
+          title: '43 Connected Modular Plugins',
+          impact: 'Chain reconnaissance, API hardening, SAST, supply-chain inspection, runtime fuzzing, CI/CD security, and reporting.',
+        },
+        {
+          title: 'One-Click Productivity Workflows',
+          impact: 'Populate email drafts, meeting summaries, project plans, and sentiment analysis directly from templates.',
+        },
+        {
+          title: 'Private SQLite WAL Tenant Storage',
+          impact: 'All conversations, uploaded documents, hashed API keys, and audit trails stay isolated per organization.',
+        },
+        {
+          title: 'Multi-Provider Cost Control',
+          impact: 'Route tasks across Gemini, OpenAI, Anthropic, or self-hosted Ollama with live token and request tracking.',
+        },
+      ],
+      featuresHeading: '02. Platform Capabilities',
+      featuresSubtitle: 'Engineered across conversational orchestration, plugin pipelines, governance, and developer APIs.',
+      featureCategories: [
+        {
+          num: '01',
+          category: 'Conversational Core',
+          items: [
+            { name: 'Context Management', desc: 'Persisted conversation turns with SQLite history and document attachment tracking.' },
+            { name: 'Dual-Language UI & Voice', desc: 'Full English and Hebrew RTL interfaces with real-time STT transcription and TTS playback.' },
+            { name: 'Workspace Agent Tools', desc: 'Direct function-calling tools to open tabs, edit agents, queue tasks, and search memory.' },
+          ],
+        },
+        {
+          num: '02',
+          category: 'Data & Automation',
+          items: [
+            { name: 'Plugin Architecture', desc: '43 specialized TypeScript playbooks selectable per agent or pipeline stage.' },
+            { name: 'Sequential Council & Workflows', desc: 'Query 2–14 agents independently and synthesize consensus or run up to 30-step pipelines.' },
+            { name: 'Real-Time Code & Spec Analysis', desc: 'Upload TypeScript, Python, SQL, YAML, PDF, or images directly into Live Work panes.' },
+          ],
+        },
+        {
+          num: '03',
+          category: 'Security & Governance',
+          items: [
+            { name: 'Role-Based Access', desc: 'Owner and admin gates on agent mutations, workflows, API keys, and brand voice rules.' },
+            { name: 'Hashed Credentials & Sessions', desc: 'Bcrypt password hashing, SHA-256 API keys, and HttpOnly partitioned session cookies.' },
+            { name: 'Audit & Telemetry Export', desc: 'Every login, chat, task, and key event logged with instant CSV and JSON export.' },
+          ],
+        },
+        {
+          num: '04',
+          category: 'Developer & UI Engine',
+          items: [
+            { name: 'Direct REST /api/v1/* API', desc: 'Authenticate automated pipelines with generated artex_ API keys.' },
+            { name: 'Theme Engine', desc: 'Instant switching across Dark Breeze, Gold Port, and Neon Shade palettes.' },
+            { name: 'Token Cost Analytics', desc: 'Track per-model requests, character throughput, and estimated monthly tokens.' },
+          ],
+        },
+      ],
+      architectureHeading: '03. Verified System Architecture',
+      architectureSubtitle: 'Implemented runtime engines, commercial billing loops, and persistence guarantees wired into every workspace.',
+      architectureCards: [
+        {
+          domain: 'Execution & Orchestration',
+          summary: 'Dual-pane Live Work streams adaptive stages with document uploads, Gemini Live voice control, and multi-agent council synthesis.',
+          guarantee: 'Supports Gemini, OpenAI, Anthropic, and offline local Ollama (127.0.0.1:11435) without silent cloud fallback.',
+          scope: '43 Plugins · 6 Pipelines',
+        },
+        {
+          domain: 'Commercial & CRM Operations',
+          summary: 'GoHighLevel API v2 sub-account sync paired with Stripe Checkout, SHA-256 contract seals, Twilio/Resend dispatch, and background jobs.',
+          guarantee: 'Every client engagement binds findings, deliverables, contracts, invoices, and recurring retainers inside one ledger.',
+          scope: '36 GHL Endpoints · 5 Pillars',
+        },
+        {
+          domain: 'Tenant Persistence & Backup',
+          summary: 'Organization-isolated SQLite WAL database with FTS5 memory indexing, bcrypt + HttpOnly JWT sessions, and hashed API keys.',
+          guarantee: 'Real-time Firestore cloud sync plus portable full-workspace JSON export and idempotent restore.',
+          scope: 'SQLite WAL + Firestore Sync',
+        },
+      ],
+    },
+    common: {
+      deleteBtn: 'Delete',
     },
     pricing: {
       title: 'Commercial Plans & Pricing',
@@ -760,6 +1035,12 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
     statusNotConnected: 'לא מחובר',
     statusAuthenticated: 'מחובר',
     signOut: 'התנתק',
+    themes: {
+      label: 'ערכת נושא',
+      'dark-breeze': 'בריזה כהה',
+      'gold-port': 'נמל זהב',
+      'neon-shade': 'צל ניאון',
+    },
     nav: {
       work: 'מרחב עבודה חי',
       chat: 'שיחת AI',
@@ -768,6 +1049,7 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
       council: 'מועצת סוכנים',
       memory: 'מאגר ידע',
       workflows: 'תהליכי עבודה',
+      business: 'עסקים ו-CRM',
       pricing: 'תמחור ותוכניות',
       admin: 'ניהול ובקרה',
       spectacle: 'ליבת 3D',
@@ -790,6 +1072,11 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
       signingInBtn: 'מתחבר...',
       switchToLogin: 'כבר יש לך חשבון? להתחברות',
       switchToRegister: 'ארגון חדש? לפתיחת חשבון',
+      googleSignInBtn: 'המשך עם Google (גיבוי וסנכרון בענן)',
+      googleSigningInBtn: 'מתחבר לחשבון Google...',
+      googleSyncHint:
+        'התחברות עם Google מגבה אוטומטית את הסוכנים, התהליכים, מאגר הידע, הקבצים והשיחות שלך ל-Firestore.',
+      orDivider: 'או התחברו עם דוא״ל וסיסמה',
     },
     spectacle: {
       dragHint: 'גרור לסיבוב חופשי או לחץ על פאה',
@@ -891,7 +1178,7 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
     },
     work: {
       title: 'מרחב עבודה חי',
-      subtitle: 'משטח ביצוע פתוח בזמן אמת עם 10 תוספים מחוברים וחלוקת שיחה.',
+      subtitle: 'משטח ביצוע פתוח בזמן אמת עם 43 תוספים מחוברים וחלוקת שיחה.',
       singlePaneBtn: 'תצוגה אחת',
       splitPaneBtn: 'פצל שיחה',
       paneLabelPrimary: 'סביבה א׳',
@@ -913,7 +1200,7 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
       openCanvasTitle: 'משטח עבודה פתוח',
       openCanvasSubtitle:
         'צרפו קבצי קוד, מפרטי API, לוגים או PDF למטה וצפו בכל שלבי התוספים רצים וזורמים בזמן אמת.',
-      connectedPluginsHeading: '10 תוספי TypeScript מחוברים',
+      connectedPluginsHeading: '43 תוספי TypeScript מחוברים',
       attachedDocsHeading: 'מסמכים מצורפים',
       liveStagesHeading: 'ביצוע שלבי צינור בזמן אמת',
       stagePending: 'ממתין',
@@ -921,8 +1208,13 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
       stageCompleted: 'הושלם',
       stageFailed: 'נכשל',
       youLabel: 'אתם',
-      assistantLabel: 'ספקצ׳ר · צינור חי',
+      assistantLabel: "ספקצ׳ר · צינור חי",
       focusPaneHint: 'לחצו על כל חלונית כדי לנתב אליה את שורת הצ׳אט התחתונה',
+      savedChatsBtn: 'שיחות שמורות',
+      noSavedChats: 'אין שיחות שמורות עדיין.',
+      closeBtn: 'סגור',
+      searchPluginsPlaceholder: 'חיפוש בין 43 תוספים לפי שם, מזהה או תחום...',
+      allCategoriesLabel: 'כל הקטגוריות',
     },
     voice: {
       micStart: 'דבר',
@@ -965,6 +1257,14 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
       disabledLabel: 'מושהה',
       toggleEnable: 'הפעל',
       toggleDisable: 'השהה',
+      editBtn: 'ערוך',
+      saveChangesBtn: 'שמור שינויים',
+      deleteBtn: 'מחק',
+      cancelBtn: 'ביטול',
+      savedNotice: 'הסוכן נשמר בהצלחה.',
+      searchPluginsPlaceholder: 'סינון 43 תוספים...',
+      allCategoriesLabel: 'כל הקטגוריות',
+      clearPluginsBtn: 'נקה',
     },
     tasks: {
       title: 'מנהל משימות',
@@ -989,6 +1289,7 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
       },
       resultLabel: 'תוצאה',
       errorLabel: 'שגיאה',
+      savedNotice: 'המשימה נשמרה.',
     },
     council: {
       title: 'מועצת סוכנים',
@@ -1019,6 +1320,7 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
       clearSearchBtn: 'נקה',
       emptyState: 'לא נמצאו רשומות ידע תואמות.',
       deleteBtn: 'מחק',
+      savedNotice: 'רשומת הידע נשמרה.',
     },
     workflows: {
       title: 'בונה תהליכים',
@@ -1037,6 +1339,7 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
       emptyState: 'לא הוגדרו תהליכי עבודה עדיין.',
       stepsCount: 'שלבים',
       lastRunTitle: 'פלט הרצת התהליך האחרונה',
+      savedNotice: 'התהליך נשמר.',
     },
     admin: {
       title: 'ניהול ובקרה',
@@ -1064,6 +1367,163 @@ export const TRANSLATIONS: Record<Locale, TranslationBundle> = {
       noAudit: 'לא נרשמו אירועי ביקורת עדיין.',
       billingBtn: 'ניהול מנוי',
       billingNote: 'דורש הגדרת Stripe בשרת',
+      brandVoiceTitle: 'קול מותג והנחיות ארגוניות',
+      brandVoiceDesc: 'מוזרק אוטומטית לכל שיחה וצינור עבודה בארגון.',
+      brandVoicePlaceholder: 'לדוגמה: ענה בתמציתיות, ציין עובדות מאומתות בלבד ושמור על טון מקצועי.',
+      brandVoiceSaveBtn: 'שמור הנחיות',
+      brandVoiceSavingBtn: 'שומר...',
+      brandVoiceSaved: 'הנחיות המותג נשמרו לארגון.',
+      exportCsvBtn: 'ייצא CSV',
+      exportJsonBtn: 'ייצא JSON',
+      estTokensCol: 'אומדן טוקנים',
+      copyKeyBtn: 'העתק מפתח',
+      copiedKeyLabel: 'הועתק',
+      taskBreakdownLabel: 'פילוח סטטוס משימות',
+      cloudSyncTitle: 'סנכרון ענן וגיבוי סביבת העבודה',
+      cloudSyncDesc:
+        'סנכרון דו-כיווני ל-Firestore שומר את הסוכנים, התהליכים, מאגר הידע, המסמכים והשיחות גם לאחר אתחול שרת.',
+      syncNowBtn: 'סנכרן ושמור תמונת מצב',
+      syncingLabel: 'מסנכרן...',
+      syncedLabel: 'מסונכרן בענן',
+      notConnectedCloudLabel: 'Google Sync לא מקושר',
+      connectGoogleBtn: 'חבר גיבוי Google',
+      exportBackupBtn: 'הורד גיבוי מלא (.json)',
+      importBackupBtn: 'שחזר מגיבוי (.json)',
+      restoredNotice: 'גיבוי סביבת העבודה שוחזר בהצלחה.',
+      connectedAsLabel: 'חשבון מסונכרן',
+      offlineBackupHint:
+        'חברו חשבון Google למעלה לסנכרון אוטומטי בענן, או ייצאו ושחזרו גיבוי JSON מלא בכל עת.',
+      tasksLabel: 'משימות',
+      chatsLabel: 'שיחות',
+      docsLabel: 'מסמכים',
+    },
+    templates: {
+      toggleBtn: 'תבניות חכמות',
+      heading: 'תבניות פרודוקטיביות בלחיצה',
+      items: [
+        {
+          id: 'email',
+          label: 'טיוטת דוא״ל',
+          prompt: 'נסח תשובת דוא״ל מקצועית וברורה בהתאם לקול המותג של הארגון. נקודות עיקריות:\n',
+        },
+        {
+          id: 'meeting',
+          label: 'סיכום פגישה',
+          prompt: 'המר את סיכום הפגישה הבא להחלטות, בעלי משימות, סיכונים ופעולות המשך מתוארכות:\n\n',
+        },
+        {
+          id: 'plan',
+          label: 'תוכנית פרויקט',
+          prompt: 'בנה תוכנית ביצוע רב-שלבית עם אבני דרך, תלויות ואחראים עבור:\n',
+        },
+        {
+          id: 'summarize',
+          label: 'תקציר מהיר',
+          prompt: 'סכם את המסמך או הטקסט המצורף לנקודות מפתח תמציתיות, עובדות מאומתות ושאלות פתוחות:\n\n',
+        },
+        {
+          id: 'sentiment',
+          label: 'סנטימנט וכוונה',
+          prompt: 'נתח סנטימנט, רמת דחיפות, כוונה עיקרית והמלצה להמשך טיפול עבור השיחה הבאה:\n\n',
+        },
+      ],
+    },
+    portal: {
+      navFeatures: 'יכולות',
+      navArchitecture: 'ארכיטקטורה',
+      whyHeading: '01. מדוע ספקצ׳ר (ARTEX AI)',
+      whySubtitle: 'סביבה אחודה המשלבת זיכרון הקשר, קול מותג ארגוני, תוספים מודולריים ובידוד דיירים.',
+      whyItems: [
+        {
+          title: 'ניהול הקשר רב-תורי',
+          impact: 'שומר על היסטוריית השיחה וזיכרון FTS5 ארגוני מסונכרנים לתשובות מדויקות.',
+        },
+        {
+          title: 'קול מותג עקבי לכל צוות',
+          impact: 'הגדירו הנחיות סגנון פעם אחת; כל מודל וצינור עבודה מאמץ אותן אוטומטית.',
+        },
+        {
+          title: '43 תוספים מודולריים מחוברים',
+          impact: 'שילוב מיפוי API, ביקורת קוד, SAST, בדיקת תלויות, פאזינג, CI/CD ודוחות.',
+        },
+        {
+          title: 'תבניות פרודוקטיביות מיידיות',
+          impact: 'טיוטות מייל, סיכומי פגישות, תוכניות עבודה וניתוח סנטימנט בלחיצה אחת.',
+        },
+        {
+          title: 'פרטיות מלאה במסד מבודד',
+          impact: 'כל השיחות, המסמכים, מפתחות ה-API ויומני הביקורת נשמרים בהפרדה ארגונית מלאה.',
+        },
+        {
+          title: 'גמישות מול ספקי מודלים',
+          impact: 'ניתוב בין Gemini, OpenAI, Anthropic או Ollama מקומי עם מעקב שימוש וטוקנים.',
+        },
+      ],
+      featuresHeading: '02. מערך היכולות המלא',
+      featuresSubtitle: 'מתוכנן לתזמור שיחות, הרצת צינורות תוספים, בקרה ארגונית וחיבור API.',
+      featureCategories: [
+        {
+          num: '01',
+          category: 'ליבת שיחה והקשר',
+          items: [
+            { name: 'ניהול הקשר מתמשך', desc: 'שמירת שיחות ומסמכים מצורפים במסד נתונים ארגוני.' },
+            { name: 'ממשק וקול דו-לשוני', desc: 'תמיכה מלאה בעברית (RTL) ואנגלית כולל תמלול והקראה קולית.' },
+            { name: 'כלי סוכן חיים בממשק', desc: 'פתיחת לשוניות, עריכת סוכנים, יצירת משימות וחיפוש זיכרון מתוך השיחה.' },
+          ],
+        },
+        {
+          num: '02',
+          category: 'אוטומציה ונתונים',
+          items: [
+            { name: 'ארכיטקטורת תוספים', desc: '43 ספריות ביצוע מובנות הניתנות לשיוך לכל סוכן או צינור עבודה.' },
+            { name: 'מועצת סוכנים ותהליכים', desc: 'התייעצות סדרתית בין 2–14 סוכנים והרצת תהליכים בני עד 30 שלבים.' },
+            { name: 'ניתוח קבצים בזמן אמת', desc: 'טעינת קוד, לוגים, מפרטי YAML/JSON, PDF ותמונות ישירות למרחב העבודה.' },
+          ],
+        },
+        {
+          num: '03',
+          category: 'אבטחה וממשל',
+          items: [
+            { name: 'הרשאות מבוססות תפקיד', desc: 'הפרדת הרשאות בין בעלים/מנהל לבין חברי צוות בשינויי תצורה ומפתחות.' },
+            { name: 'אימות והצפנה מחמירים', desc: 'סיסמאות bcrypt, מפתחות SHA-256 ועוגיות סשן מאובטחות HttpOnly.' },
+            { name: 'יומן ביקורת וייצוא', desc: 'תיעוד כל פעולה עם אפשרות ייצוא מיידית ל-CSV ול-JSON.' },
+          ],
+        },
+        {
+          num: '04',
+          category: 'חוויית מפתח ועיצוב',
+          items: [
+            { name: 'ממשק REST /api/v1/*', desc: 'הפעלה אוטומטית מקצה לקצה באמצעות מפתחות API ארגוניים מסוג artex_.' },
+            { name: 'מנוע ערכות נושא', desc: 'מעבר מיידי בין Dark Breeze, Gold Port ו-Neon Shade.' },
+            { name: 'אנליטיקת טוקנים ועלויות', desc: 'מעקב בקשות, תווים ואומדן טוקנים לפי ספק ומודל.' },
+          ],
+        },
+      ],
+      architectureHeading: '03. ארכיטקטורה מאומתת בפועל',
+      architectureSubtitle: 'מנועי זמן אמת, מחזורי חיוב והגנת נתונים המחוברים ישירות לסביבת העבודה.',
+      architectureCards: [
+        {
+          domain: 'הרצה ותזמור סוכנים',
+          summary: 'מרחב Live Work כפול-חלוניות עם הזרמת שלבים, קלט מסמכים, שליטה קולית ומועצת סוכנים סדרתית.',
+          guarantee: 'תמיכה ב-Gemini, OpenAI, Anthropic ו-Ollama מקומי אופליין (127.0.0.1:11435) ללא זליגה לענן.',
+          scope: '43 תוספים · 6 צינורות',
+        },
+        {
+          domain: 'תפעול עסקי ו-CRM',
+          summary: 'סנכרון GoHighLevel API v2, תשלומי Stripe, חתימת חוזים SHA-256, דיוור Twilio/Resend ותזמון משימות.',
+          guarantee: 'כל התקשרות לקוח מחברת ממצאים, דוחות, הסכמים, חשבוניות וריטיינרים באותו יומן.',
+          scope: '36 נקודות GHL · 5 עמודים',
+        },
+        {
+          domain: 'התמדה, בידוד וגיבוי',
+          summary: 'מסד SQLite WAL מבודד לכל ארגון עם חיפוש FTS5, סשנים מוצפנים ומפתחות API מגובבים.',
+          guarantee: 'סנכרון ענן בזמן אמת ב-Firestore לצד ייצוא ושחזור JSON מלא בכל עת.',
+          scope: 'SQLite WAL + Firestore Sync',
+        },
+      ],
+    },
+    common: {
+      deleteBtn: 'מחק',
     },
     pricing: {
       title: 'תוכניות ומודל תמחור',

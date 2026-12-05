@@ -6,6 +6,7 @@ import {
   Columns2,
   FileCode2,
   FileText,
+  History,
   Layers,
   Loader2,
   Maximize2,
@@ -13,8 +14,11 @@ import {
   MicOff,
   Paperclip,
   RotateCcw,
+  Search,
   Send,
+  Sparkles,
   Square,
+  Trash2,
   Volume2,
   VolumeX,
   X,
@@ -27,7 +31,20 @@ import {
   uploadDocumentFile,
   VoiceName,
 } from '../../lib/api';
-import { useVoiceControls } from '../../lib/useVoiceControls';
+import {
+  ARTEXLocalOllama,
+  isLocalOllamaBridgeSelected,
+  sendToARTEXLocalModel,
+} from '../../lib/localOllama';
+import type { VoiceControls } from '../../lib/useVoiceControls';
+import {
+  dispatchWorkspaceActions,
+  loadUserDraft,
+  notifyWorkspaceUpdated,
+  saveUserDraft,
+  subscribeWorkspaceAction,
+  subscribeWorkspaceUpdated,
+} from '../../lib/workspaceBridge';
 import { ContinuousVoiceBar } from './ContinuousVoiceBar';
 import {
   PIPELINES,
@@ -37,6 +54,7 @@ import type {
   PipelineDefinition,
   PipelineId,
   PipelineSSEEvent,
+  PluginCategory,
   PluginDefinition,
   PluginId,
   StageProgressState,
@@ -46,9 +64,15 @@ import type { AgentRecord } from './AgentsView';
 
 interface LiveWorkViewProps {
   token: string;
+  userId?: string;
   locale: Locale;
   t: TranslationBundle['work'];
   voiceT: TranslationBundle['voice'];
+  templates: TranslationBundle['templates'];
+  deleteLabel: string;
+  voice: VoiceControls;
+  isVoiceTarget?: boolean;
+  isActive?: boolean;
 }
 
 interface PaneMessage {
@@ -76,14 +100,40 @@ interface PaneState {
   error: string | null;
 }
 
-function createInitialPane(id: 'A' | 'B'): PaneState {
+interface PersistedPaneConfig {
+  conversationId?: string;
+  pipelineId: PipelineId;
+  selectedPluginIds: PluginId[];
+  agentId: string;
+  provider: 'gemini' | 'openai' | 'anthropic' | 'ollama';
+}
+
+interface SavedConversationRow {
+  id: string;
+  title: string;
+  created_at: string;
+  message_count?: number;
+  last_message_preview?: string | null;
+}
+
+interface SavedPipelineRunRow {
+  id: string;
+  conversation_id: string | null;
+  pipeline_id: string;
+  prompt: string;
+  status: string;
+  started_at: string;
+  completed_at: string | null;
+}
+
+function createInitialPane(id: 'A' | 'B', saved?: Partial<PersistedPaneConfig>): PaneState {
   return {
     id,
-    conversationId: undefined,
-    pipelineId: 'auto-adaptive',
-    selectedPluginIds: [],
-    agentId: '',
-    provider: 'gemini',
+    conversationId: saved?.conversationId,
+    pipelineId: saved?.pipelineId || 'auto-adaptive',
+    selectedPluginIds: Array.isArray(saved?.selectedPluginIds) ? saved.selectedPluginIds : [],
+    agentId: saved?.agentId || '',
+    provider: saved?.provider || 'gemini',
     attachedDocs: [],
     messages: [],
     liveRunId: null,
@@ -101,30 +151,92 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export const LiveWorkView: React.FC<LiveWorkViewProps> = ({ token, locale, t, voiceT }) => {
-  const [isSplit, setIsSplit] = useState(false);
-  const [activePaneId, setActivePaneId] = useState<'A' | 'B'>('A');
+export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
+  token,
+  userId,
+  locale,
+  t,
+  voiceT,
+  templates,
+  deleteLabel,
+  voice,
+  isVoiceTarget,
+  isActive = true,
+}) => {
+  const initialLayout = loadUserDraft<{ isSplit: boolean; activePaneId: 'A' | 'B' }>(
+    userId,
+    'work_layout',
+    { isSplit: false, activePaneId: 'A' }
+  );
+  const initialPaneACfg = loadUserDraft<PersistedPaneConfig | undefined>(
+    userId,
+    'work_pane_A',
+    undefined
+  );
+  const initialPaneBCfg = loadUserDraft<PersistedPaneConfig | undefined>(
+    userId,
+    'work_pane_B',
+    undefined
+  );
+  const initialDraftPrompts = loadUserDraft<{ A: string; B: string }>(
+    userId,
+    'work_drafts',
+    { A: '', B: '' }
+  );
+
+  const [isSplit, setIsSplit] = useState(Boolean(initialLayout.isSplit));
+  const [activePaneId, setActivePaneId] = useState<'A' | 'B'>(
+    initialLayout.activePaneId === 'B' ? 'B' : 'A'
+  );
   const [panes, setPanes] = useState<{ A: PaneState; B: PaneState }>({
-    A: createInitialPane('A'),
-    B: createInitialPane('B'),
+    A: createInitialPane('A', initialPaneACfg),
+    B: createInitialPane('B', initialPaneBCfg),
   });
   const [draftPrompts, setDraftPrompts] = useState<{ A: string; B: string }>({
-    A: '',
-    B: '',
+    A: initialDraftPrompts.A || '',
+    B: initialDraftPrompts.B || '',
   });
   const [showPluginsDrawer, setShowPluginsDrawer] = useState(false);
+  const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
+  const [historyTab, setHistoryTab] = useState<'chats' | 'runs'>('chats');
+  const [showTemplatesDrawer, setShowTemplatesDrawer] = useState(false);
+  const [savedConversations, setSavedConversations] = useState<SavedConversationRow[]>([]);
+  const [savedPipelineRuns, setSavedPipelineRuns] = useState<SavedPipelineRunRow[]>([]);
   const [plugins, setPlugins] = useState<PluginDefinition[]>(Object.values(PLUGINS));
   const [pipelines, setPipelines] = useState<PipelineDefinition[]>(PIPELINES);
   const [agents, setAgents] = useState<AgentRecord[]>([]);
   const [dragActive, setDragActive] = useState(false);
+  const [pluginSearch, setPluginSearch] = useState('');
+  const [pluginCategory, setPluginCategory] = useState<'all' | PluginCategory>('all');
 
-  const voice = useVoiceControls({ token, locale });
+  const filteredPlugins = plugins.filter((pl) => {
+    if (pluginCategory !== 'all' && pl.category !== pluginCategory) return false;
+    const q = pluginSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      pl.id.toLowerCase().includes(q) ||
+      pl.nameEn.toLowerCase().includes(q) ||
+      pl.nameHe.toLowerCase().includes(q) ||
+      pl.summaryEn.toLowerCase().includes(q) ||
+      pl.summaryHe.toLowerCase().includes(q) ||
+      pl.category.toLowerCase().includes(q)
+    );
+  });
+
+  const isVoiceTargetRef = useRef(isVoiceTarget ?? isActive);
+  isVoiceTargetRef.current = isVoiceTarget ?? isActive;
+
   const voiceRef = useRef(voice);
   voiceRef.current = voice;
   const autoSpeakRef = useRef(voice.autoSpeak);
   autoSpeakRef.current = voice.autoSpeak;
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const dictationBaseDraftRef = useRef<{ paneId: 'A' | 'B'; text: string }>({
+    paneId: 'A',
+    text: '',
+  });
   const abortRefs = useRef<{ A: AbortController | null; B: AbortController | null }>({
     A: null,
     B: null,
@@ -133,6 +245,158 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({ token, locale, t, vo
     A: null,
     B: null,
   });
+
+  useEffect(() => {
+    saveUserDraft(userId, 'work_layout', { isSplit, activePaneId });
+  }, [userId, isSplit, activePaneId]);
+
+  useEffect(() => {
+    saveUserDraft(userId, 'work_drafts', draftPrompts);
+  }, [userId, draftPrompts]);
+
+  useEffect(() => {
+    saveUserDraft<PersistedPaneConfig>(userId, 'work_pane_A', {
+      conversationId: panes.A.conversationId,
+      pipelineId: panes.A.pipelineId,
+      selectedPluginIds: panes.A.selectedPluginIds,
+      agentId: panes.A.agentId,
+      provider: panes.A.provider,
+    });
+  }, [
+    userId,
+    panes.A.conversationId,
+    panes.A.pipelineId,
+    panes.A.selectedPluginIds,
+    panes.A.agentId,
+    panes.A.provider,
+  ]);
+
+  useEffect(() => {
+    saveUserDraft<PersistedPaneConfig>(userId, 'work_pane_B', {
+      conversationId: panes.B.conversationId,
+      pipelineId: panes.B.pipelineId,
+      selectedPluginIds: panes.B.selectedPluginIds,
+      agentId: panes.B.agentId,
+      provider: panes.B.provider,
+    });
+  }, [
+    userId,
+    panes.B.conversationId,
+    panes.B.pipelineId,
+    panes.B.selectedPluginIds,
+    panes.B.agentId,
+    panes.B.provider,
+  ]);
+
+  const updatePane = (paneId: 'A' | 'B', updater: (prev: PaneState) => PaneState) => {
+    setPanes((prev) => ({
+      ...prev,
+      [paneId]: updater(prev[paneId]),
+    }));
+  };
+
+  const loadConversationIntoPane = async (paneId: 'A' | 'B', conversationId: string) => {
+    try {
+      const data = await apiRequest<{
+        id: string;
+        messages?: Array<{
+          id?: string;
+          role: 'user' | 'assistant';
+          content: string;
+          created_at?: string;
+        }>;
+        pipelineRuns?: Array<{
+          id: string;
+          pipeline_id?: string;
+          plugin_ids_json?: string;
+          stages_json?: string;
+        }>;
+      }>(`/conversations/${conversationId}`, token);
+
+      const loadedMsgs: PaneMessage[] = Array.isArray(data?.messages)
+        ? data.messages.map((m, idx) => ({
+            id: m.id || `loaded-${idx}-${Date.now()}`,
+            role: m.role === 'user' ? 'user' : 'assistant',
+            content: m.content,
+            createdAt: m.created_at || new Date().toISOString(),
+          }))
+        : [];
+
+      let latestStages: StageProgressState[] = [];
+      let latestPlugins: PluginId[] = [];
+      const latestRun = Array.isArray(data?.pipelineRuns) ? data.pipelineRuns[0] : undefined;
+      if (latestRun?.stages_json) {
+        try {
+          const parsedStages = JSON.parse(latestRun.stages_json);
+          if (Array.isArray(parsedStages)) latestStages = parsedStages;
+        } catch {
+          latestStages = [];
+        }
+      }
+      if (latestRun?.plugin_ids_json) {
+        try {
+          const parsedPlugins = JSON.parse(latestRun.plugin_ids_json);
+          if (Array.isArray(parsedPlugins)) latestPlugins = parsedPlugins;
+        } catch {
+          latestPlugins = [];
+        }
+      }
+
+      updatePane(paneId, (p) => ({
+        ...p,
+        conversationId,
+        messages: loadedMsgs,
+        liveRunId: latestRun?.id || null,
+        liveActivePlugins: latestPlugins,
+        liveStages: latestStages,
+        error: null,
+      }));
+    } catch (err) {
+      updatePane(paneId, (p) => ({
+        ...p,
+        conversationId: undefined,
+        error: (err as Error).message,
+      }));
+    }
+  };
+
+  const loadSavedConversations = async () => {
+    try {
+      const [list, runs] = await Promise.all([
+        apiRequest<SavedConversationRow[]>('/conversations', token),
+        apiRequest<SavedPipelineRunRow[]>('/pipelines/runs', token),
+      ]);
+      setSavedConversations(Array.isArray(list) ? list : []);
+      setSavedPipelineRuns(Array.isArray(runs) ? runs : []);
+    } catch {
+      // Ignore transient list errors
+    }
+  };
+
+  const handleDeleteSavedConversation = async (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    try {
+      await apiRequest(`/conversations/${id}`, token, { method: 'DELETE' });
+      for (const pid of ['A', 'B'] as const) {
+        if (panes[pid].conversationId === id) {
+          handleResetPane(pid);
+        }
+      }
+      await loadSavedConversations();
+      notifyWorkspaceUpdated('conversations');
+    } catch (err) {
+      updatePane(activePaneId, (p) => ({ ...p, error: (err as Error).message }));
+    }
+  };
+
+  const loadAgentsList = async () => {
+    try {
+      const list = await apiRequest<AgentRecord[]>('/agents', token);
+      setAgents((Array.isArray(list) ? list : []).filter((a) => a.enabled === 1));
+    } catch {
+      setAgents([]);
+    }
+  };
 
   useEffect(() => {
     fetchPluginCatalog(token)
@@ -144,21 +408,55 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({ token, locale, t, vo
         // Fallback to shared static definitions if offline
       });
 
-    apiRequest<AgentRecord[]>('/agents', token)
-      .then((list) =>
-        setAgents((Array.isArray(list) ? list : []).filter((a) => a.enabled === 1))
-      )
-      .catch(() => {
-        setAgents([]);
-      });
+    void loadAgentsList();
+    void loadSavedConversations();
+
+    if (initialPaneACfg?.conversationId) {
+      void loadConversationIntoPane('A', initialPaneACfg.conversationId);
+    }
+    if (initialPaneBCfg?.conversationId) {
+      void loadConversationIntoPane('B', initialPaneBCfg.conversationId);
+    }
   }, [token]);
 
-  const updatePane = (paneId: 'A' | 'B', updater: (prev: PaneState) => PaneState) => {
-    setPanes((prev) => ({
-      ...prev,
-      [paneId]: updater(prev[paneId]),
-    }));
-  };
+  const activePaneRef = useRef(activePaneId);
+  activePaneRef.current = activePaneId;
+
+  useEffect(() => {
+    const unsubUpdated = subscribeWorkspaceUpdated((scope) => {
+      if (scope === 'agents' || scope === 'all') {
+        void loadAgentsList();
+      }
+      if (scope === 'conversations' || scope === 'all') {
+        void loadSavedConversations();
+      }
+    });
+
+    const unsubAction = subscribeWorkspaceAction((action) => {
+      if (action.type === 'navigate' && action.tab === 'work') {
+        if (typeof action.splitView === 'boolean') {
+          setIsSplit(action.splitView);
+          if (!action.splitView) setActivePaneId('A');
+        }
+        if (action.activePane === 'A' || action.activePane === 'B') {
+          setActivePaneId(action.activePane);
+        }
+      } else if (action.type === 'fill_form' && action.target === 'work_prompt') {
+        const f = action.fields || {};
+        if (typeof f.prompt === 'string') {
+          const pid = activePaneRef.current;
+          setDraftPrompts((prev) => ({ ...prev, [pid]: String(f.prompt) }));
+        }
+      } else if (action.type === 'open_conversation' && action.target === 'work') {
+        void loadConversationIntoPane(activePaneRef.current, action.conversationId);
+      }
+    });
+
+    return () => {
+      unsubUpdated();
+      unsubAction();
+    };
+  }, [token]);
 
   const scrollToBottom = (paneId: 'A' | 'B') => {
     const el = scrollRefs.current[paneId];
@@ -196,6 +494,9 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({ token, locale, t, vo
         attachedDocs: [...p.attachedDocs, ...uploaded].slice(0, 6),
         isUploading: false,
       }));
+      if (uploaded.length > 0) {
+        notifyWorkspaceUpdated('conversations');
+      }
     } catch (err) {
       updatePane(targetPane, (p) => ({
         ...p,
@@ -214,7 +515,9 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({ token, locale, t, vo
       ...p,
       attachedDocs: p.attachedDocs.filter((d) => d.id !== docId),
     }));
-    apiRequest(`/documents/${docId}`, token, { method: 'DELETE' }).catch(() => {});
+    apiRequest(`/documents/${docId}`, token, { method: 'DELETE' })
+      .then(() => notifyWorkspaceUpdated('conversations'))
+      .catch(() => {});
   };
 
   const handleResetPane = (paneId: 'A' | 'B') => {
@@ -262,6 +565,9 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({ token, locale, t, vo
     if (!promptText) {
       voiceRef.current.notifyContinuousIdle();
       return;
+    }
+    if (customPrompt === undefined && voiceRef.current.isRecording) {
+      voiceRef.current.stopRecording({ skipTranscribe: true });
     }
     if (currentPane.isRunning) {
       if (options.fromVoice) {
@@ -357,6 +663,8 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({ token, locale, t, vo
               : st
           ),
         }));
+      } else if (event.type === 'workspace:actions') {
+        dispatchWorkspaceActions(event.actions);
       } else if (event.type === 'pipeline:completed') {
         const msgId = `a-${Date.now()}`;
         const assistantMsg: PaneMessage = {
@@ -371,6 +679,8 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({ token, locale, t, vo
           isRunning: false,
           messages: [...p.messages, assistantMsg],
         }));
+        void loadSavedConversations();
+        notifyWorkspaceUpdated('conversations');
         if (options.fromVoice) {
           window.dispatchEvent(
             new CustomEvent<{ text: string; messageId?: string }>('artix:reply', {
@@ -392,20 +702,139 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({ token, locale, t, vo
       }
     };
 
+    const selectedAgentObj = currentPane.agentId
+      ? agents.find((a) => a.id === currentPane.agentId)
+      : undefined;
+    const effectiveProvider = selectedAgentObj ? selectedAgentObj.provider : currentPane.provider;
+
     try {
-      await streamPipelineRun({
-        token,
-        prompt: promptText,
-        pipelineId: currentPane.pipelineId,
-        pluginIds: currentPane.selectedPluginIds,
-        agentId: currentPane.agentId || undefined,
-        conversationId: currentPane.conversationId,
-        documentIds: docsSnapshot.map((d) => d.id),
-        provider: currentPane.provider,
-        locale,
-        signal: controller.signal,
-        onEvent: handleEvent,
-      });
+      if (effectiveProvider === 'ollama' && isLocalOllamaBridgeSelected()) {
+        const localModel = selectedAgentObj?.model || ARTEXLocalOllama.defaultModel;
+        const stageId = `local-ollama-${Date.now()}`;
+        const pluginLabel: PluginId = currentPane.selectedPluginIds[0] || 'scopesentry';
+
+        updatePane(paneId, (p) => ({
+          ...p,
+          liveRunId: stageId,
+          liveActivePlugins: currentPane.selectedPluginIds,
+          liveStages: [
+            {
+              stageId,
+              pluginId: pluginLabel,
+              titleEn: `Local Ollama (${localModel}) · Offline Only`,
+              titleHe: `Ollama מקומי (${localModel}) · מצב אופליין`,
+              status: 'running',
+              output: '',
+              startedAt: new Date().toISOString(),
+            },
+          ],
+        }));
+
+        const docContext =
+          docsSnapshot.length > 0
+            ? `\n\nAttached files:\n${docsSnapshot
+                .map((d) => `- ${d.filename}: ${d.previewText || '(binary attachment)'}`)
+                .join('\n')}`
+            : '';
+
+        const localRes = await sendToARTEXLocalModel({
+          prompt: `${promptText}${docContext}`,
+          history: currentPane.messages.slice(-12).map((m) => ({
+            role: m.role,
+            content: m.content,
+          })),
+          systemPrompt: selectedAgentObj?.role
+            ? `You are ${selectedAgentObj.name}: ${selectedAgentObj.role}`
+            : undefined,
+          model: localModel,
+          signal: controller.signal,
+        });
+
+        let savedConversationId = currentPane.conversationId;
+        try {
+          const saved = await apiRequest<{ conversationId: string }>(
+            '/conversations/record-local-turn',
+            token,
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                conversationId: currentPane.conversationId,
+                prompt: promptText,
+                answer: localRes.response,
+                provider: 'ollama',
+                model: localRes.model || localModel,
+                documentIds: docsSnapshot.map((d) => d.id),
+              }),
+            }
+          );
+          if (saved?.conversationId) {
+            savedConversationId = saved.conversationId;
+          }
+        } catch {
+          // Local offline inference completed even if workspace save failed
+        }
+
+        const completedAt = new Date().toISOString();
+        const msgId = `a-${Date.now()}`;
+        const assistantMsg: PaneMessage = {
+          id: msgId,
+          role: 'assistant',
+          content: localRes.response,
+          createdAt: completedAt,
+        };
+
+        updatePane(paneId, (p) => ({
+          ...p,
+          conversationId: savedConversationId,
+          isRunning: false,
+          messages: [...p.messages, assistantMsg],
+          liveStages: p.liveStages.map((st) =>
+            st.stageId === stageId
+              ? {
+                  ...st,
+                  status: 'completed',
+                  output: localRes.response,
+                  completedAt,
+                }
+              : st
+          ),
+        }));
+        void loadSavedConversations();
+        notifyWorkspaceUpdated('conversations');
+
+        if (options.fromVoice) {
+          window.dispatchEvent(
+            new CustomEvent<{ text: string; messageId?: string }>('artix:reply', {
+              detail: { text: localRes.response, messageId: msgId },
+            })
+          );
+        } else if (autoSpeakRef.current) {
+          voiceRef.current.speakText(localRes.response, msgId);
+        } else {
+          voiceRef.current.notifyContinuousIdle();
+        }
+      } else {
+        await streamPipelineRun({
+          token,
+          prompt: promptText,
+          pipelineId: currentPane.pipelineId,
+          pluginIds: currentPane.selectedPluginIds,
+          agentId: currentPane.agentId || undefined,
+          conversationId: currentPane.conversationId,
+          documentIds: docsSnapshot.map((d) => d.id),
+          provider: currentPane.provider,
+          locale,
+          voiceMode: options.fromVoice === true,
+          workspaceContext: {
+            activeTab: 'work',
+            isSplit,
+            activePaneId: paneId,
+            draftPrompt: draftPrompts[paneId],
+          },
+          signal: controller.signal,
+          onEvent: handleEvent,
+        });
+      }
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
         updatePane(paneId, (p) => ({
@@ -446,6 +875,7 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({ token, locale, t, vo
     let active = true;
 
     function handleVoiceMessage(event: Event) {
+      if (!isVoiceTargetRef.current) return;
       const custom = event as CustomEvent<{ text?: string } | string>;
       const raw =
         typeof custom.detail === 'string' ? custom.detail : custom.detail?.text;
@@ -601,9 +1031,9 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({ token, locale, t, vo
 
               <div className="pt-2 border-t border-white/10">
                 <div className="text-xs font-medium text-[#B39DDB] mb-2.5">
-                  {t.connectedPluginsHeading}
+                  {t.connectedPluginsHeading} ({plugins.length})
                 </div>
-                <div className="flex flex-wrap gap-x-4 gap-y-1.5 text-xs text-[#E0E0E0]/70 font-mono-tabular">
+                <div className="flex flex-wrap gap-x-4 gap-y-1.5 text-xs text-[#E0E0E0]/70 font-mono-tabular max-h-36 overflow-y-auto pe-1">
                   {plugins.map((pl) => (
                     <span key={pl.id} className="inline-flex items-center gap-1.5">
                       <span className="text-[#00B8D4]">•</span>
@@ -798,11 +1228,11 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({ token, locale, t, vo
   };
 
   return (
-    <div className="h-[calc(100dvh-5.75rem)] lg:h-screen flex flex-col bg-[#1A1A1D] overflow-hidden">
+    <div className="h-[calc(100dvh-5.75rem)] lg:h-screen flex flex-col bg-[var(--bg)] overflow-hidden">
       {/* Minimal Open Header Bar */}
-      <header className="shrink-0 flex flex-wrap items-center justify-between gap-3 px-5 py-2.5 border-b border-white/10 bg-[#1A1A1D]">
+      <header className="shrink-0 flex flex-wrap items-center justify-between gap-3 px-5 py-2.5 border-b border-white/10 bg-[var(--bg)]">
         <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-          <h1 className="font-display text-base sm:text-lg font-bold text-[#E0E0E0] whitespace-nowrap">
+          <h1 className="font-display text-base sm:text-lg font-bold text-[var(--text)] whitespace-nowrap">
             {t.title}
           </h1>
           <span className="hidden sm:inline text-white/25" aria-hidden="true">·</span>
@@ -867,7 +1297,29 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({ token, locale, t, vo
 
           <button
             type="button"
-            onClick={() => setShowPluginsDrawer((v) => !v)}
+            onClick={() => {
+              setShowHistoryDrawer((v) => !v);
+              setShowPluginsDrawer(false);
+              void loadSavedConversations();
+            }}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg border text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              showHistoryDrawer
+                ? 'border-[#00B8D4] bg-[#00B8D4]/15 text-[#00B8D4]'
+                : 'border-white/15 bg-[#232327] text-[#E0E0E0] hover:border-[#00B8D4]'
+            }`}
+          >
+            <History className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>
+              {t.savedChatsBtn} ({savedConversations.length})
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setShowPluginsDrawer((v) => !v);
+              setShowHistoryDrawer(false);
+            }}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg border text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
               showPluginsDrawer || activePane.selectedPluginIds.length > 0
                 ? 'border-[#00B8D4] bg-[#00B8D4]/15 text-[#00B8D4]'
@@ -922,6 +1374,127 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({ token, locale, t, vo
         </div>
       </header>
 
+      {/* Saved Chats & Pipeline Runs Drawer */}
+      {showHistoryDrawer && (
+        <div className="shrink-0 border-b border-white/10 bg-[#232327] px-5 py-3.5 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setHistoryTab('chats')}
+                className={`px-2.5 py-1 rounded border text-xs font-medium cursor-pointer transition-colors ${
+                  historyTab === 'chats'
+                    ? 'border-[#00B8D4] bg-[#00B8D4]/15 text-[#00B8D4]'
+                    : 'border-white/10 text-[#B39DDB] hover:text-white'
+                }`}
+              >
+                {t.savedChatsBtn} ({savedConversations.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setHistoryTab('runs')}
+                className={`px-2.5 py-1 rounded border text-xs font-medium cursor-pointer transition-colors ${
+                  historyTab === 'runs'
+                    ? 'border-[#00B8D4] bg-[#00B8D4]/15 text-[#00B8D4]'
+                    : 'border-white/10 text-[#B39DDB] hover:text-white'
+                }`}
+              >
+                {t.liveStagesHeading} ({savedPipelineRuns.length})
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowHistoryDrawer(false)}
+              className="text-xs text-[#00B8D4] hover:underline cursor-pointer"
+            >
+              {t.closeBtn}
+            </button>
+          </div>
+          {historyTab === 'chats' ? (
+            savedConversations.length === 0 ? (
+              <p className="text-xs text-[#E0E0E0]/60 py-1">{t.noSavedChats}</p>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 max-h-56 overflow-y-auto">
+                {savedConversations.map((conv) => {
+                  const selected = activePane.conversationId === conv.id;
+                  return (
+                    <div
+                      key={conv.id}
+                      className={`flex items-stretch rounded-lg border transition-colors ${
+                        selected
+                          ? 'border-[var(--accent-1)] bg-[var(--accent-1)]/15 text-[var(--text)]'
+                          : 'border-white/10 bg-[var(--bg)] text-[var(--text)]/85 hover:border-[var(--accent-1)]/50'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void loadConversationIntoPane(activePaneId, conv.id);
+                          setShowHistoryDrawer(false);
+                        }}
+                        className="flex-1 min-w-0 text-start p-2.5 cursor-pointer"
+                      >
+                        <div className="text-xs font-semibold truncate">{conv.title}</div>
+                        {conv.last_message_preview && (
+                          <div className="text-[11px] text-[var(--text)]/60 truncate mt-0.5">
+                            {conv.last_message_preview}
+                          </div>
+                        )}
+                        <div className="flex items-center justify-between text-[10px] font-mono-tabular text-[var(--accent-3)] mt-1">
+                          <span>{new Date(conv.created_at).toLocaleDateString()}</span>
+                          {typeof conv.message_count === 'number' && (
+                            <span>{conv.message_count} msg</span>
+                          )}
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => handleDeleteSavedConversation(conv.id, e)}
+                        aria-label={deleteLabel}
+                        title={deleteLabel}
+                        className="px-2 text-[var(--text)]/45 hover:text-[#FF80AB] cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          ) : savedPipelineRuns.length === 0 ? (
+            <p className="text-xs text-[#E0E0E0]/60 py-1">{t.noSavedChats}</p>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 max-h-56 overflow-y-auto">
+              {savedPipelineRuns.map((run) => (
+                <button
+                  key={run.id}
+                  type="button"
+                  disabled={!run.conversation_id}
+                  onClick={() => {
+                    if (run.conversation_id) {
+                      void loadConversationIntoPane(activePaneId, run.conversation_id);
+                      setShowHistoryDrawer(false);
+                    }
+                  }}
+                  className="text-start p-2.5 rounded-lg border border-white/10 bg-[var(--bg)] text-[var(--text)]/85 hover:border-[var(--accent-1)]/50 disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-mono-tabular">
+                    <span className="text-[#00B8D4] truncate">{run.pipeline_id}</span>
+                    <span className={run.status === 'completed' ? 'text-[#4ADE80]' : 'text-[#F59E0B]'}>
+                      {run.status}
+                    </span>
+                  </div>
+                  <div className="text-xs font-medium truncate mt-1">{run.prompt}</div>
+                  <div className="text-[10px] font-mono-tabular text-[var(--accent-3)] mt-1">
+                    {new Date(run.started_at).toLocaleString()}
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Collapsible Plugin Binding Drawer */}
       {showPluginsDrawer && (
         <div className="shrink-0 border-b border-white/10 bg-[#232327] px-5 py-3.5 space-y-2.5">
@@ -929,23 +1502,52 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({ token, locale, t, vo
             <span className="text-[#B39DDB]">
               {activePane.selectedPluginIds.length === 0
                 ? t.autoRoutingLabel
-                : `${t.pluginsToggleLabel}: ${activePane.selectedPluginIds.join(', ')}`}
+                : `${t.pluginsToggleLabel} (${activePane.selectedPluginIds.length}): ${activePane.selectedPluginIds.join(', ')}`}
             </span>
-            {activePane.selectedPluginIds.length > 0 && (
-              <button
-                type="button"
-                onClick={() =>
-                  updatePane(activePaneId, (p) => ({ ...p, selectedPluginIds: [] }))
-                }
-                className="text-xs text-[#00B8D4] hover:underline cursor-pointer"
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search
+                  className="w-3.5 h-3.5 text-[#E0E0E0]/45 absolute start-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  value={pluginSearch}
+                  onChange={(e) => setPluginSearch(e.target.value)}
+                  placeholder={t.searchPluginsPlaceholder}
+                  className="w-52 sm:w-64 ps-8 pe-2.5 py-1 rounded-md bg-[#1A1A1D] border border-white/15 text-xs text-[#E0E0E0] placeholder:text-[#E0E0E0]/40 focus:outline-none focus:border-[#00B8D4]"
+                />
+              </div>
+              <select
+                aria-label={t.allCategoriesLabel}
+                value={pluginCategory}
+                onChange={(e) => setPluginCategory(e.target.value as 'all' | PluginCategory)}
+                className="px-2.5 py-1 rounded-md bg-[#1A1A1D] border border-white/15 text-xs text-[#E0E0E0] focus:outline-none focus:border-[#00B8D4]"
               >
-                {t.clearPluginsBtn}
-              </button>
-            )}
+                <option value="all">{t.allCategoriesLabel}</option>
+                <option value="recon">recon</option>
+                <option value="security">security</option>
+                <option value="audit">audit</option>
+                <option value="reverse-engineering">reverse-engineering</option>
+                <option value="automation">automation</option>
+                <option value="governance">governance</option>
+              </select>
+              {activePane.selectedPluginIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    updatePane(activePaneId, (p) => ({ ...p, selectedPluginIds: [] }))
+                  }
+                  className="text-xs text-[#00B8D4] hover:underline cursor-pointer"
+                >
+                  {t.clearPluginsBtn}
+                </button>
+              )}
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
-            {plugins.map((pl) => {
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 max-h-72 overflow-y-auto pe-1">
+            {filteredPlugins.map((pl) => {
               const selected = activePane.selectedPluginIds.includes(pl.id);
               return (
                 <button
@@ -1109,24 +1711,66 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({ token, locale, t, vo
             </div>
 
             {!activePane.agentId && (
-              <select
-                aria-label="Provider"
-                value={activePane.provider}
-                onChange={(e) =>
-                  updatePane(activePaneId, (p) => ({
-                    ...p,
-                    provider: e.target.value as PaneState['provider'],
-                  }))
-                }
-                className="px-2.5 py-1.5 rounded-lg bg-[#232327] border border-white/15 text-xs text-[#E0E0E0] focus:outline-none focus:border-[#00B8D4]"
-              >
-                <option value="gemini">Gemini</option>
-                <option value="openai">OpenAI</option>
-                <option value="anthropic">Anthropic</option>
-                <option value="ollama">Ollama</option>
-              </select>
+              <>
+                <select
+                  aria-label="Provider"
+                  value={activePane.provider}
+                  onChange={(e) =>
+                    updatePane(activePaneId, (p) => ({
+                      ...p,
+                      provider: e.target.value as PaneState['provider'],
+                    }))
+                  }
+                  className="px-2.5 py-1.5 rounded-lg bg-[var(--surface)] border border-white/15 text-xs text-[var(--text)] focus:outline-none focus:border-[var(--accent-1)]"
+                >
+                  <option value="gemini">Gemini</option>
+                  <option value="openai">OpenAI</option>
+                  <option value="anthropic">Anthropic</option>
+                  <option value="ollama">Ollama</option>
+                </select>
+                {activePane.provider === 'ollama' && isLocalOllamaBridgeSelected() && (
+                  <span className="font-mono-tabular text-[11px] text-[#00B8D4] px-2 py-1 rounded-md border border-[#00B8D4]/30 bg-[#00B8D4]/10">
+                    Local 127.0.0.1:11435 · Offline
+                  </span>
+                )}
+              </>
             )}
+
+            <button
+              type="button"
+              onClick={() => setShowTemplatesDrawer((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                showTemplatesDrawer
+                  ? 'border-[var(--accent-1)] bg-[var(--accent-1)]/15 text-[var(--accent-1)]'
+                  : 'border-white/15 bg-[var(--surface)] text-[var(--accent-3)] hover:border-[var(--accent-1)] hover:text-[var(--text)]'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{templates.toggleBtn}</span>
+            </button>
           </div>
+
+          {showTemplatesDrawer && (
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              {templates.items.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setDraftPrompts((prev) => ({
+                      ...prev,
+                      [activePaneId]: item.prompt,
+                    }));
+                    setShowTemplatesDrawer(false);
+                    window.requestAnimationFrame(() => promptTextareaRef.current?.focus());
+                  }}
+                  className="text-start px-3 py-2 rounded-lg border border-white/10 bg-[var(--surface)] hover:border-[var(--accent-1)] text-xs font-medium text-[var(--text)] transition-colors cursor-pointer truncate"
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          )}
 
           {/* Bottom Composer Row */}
           <form
@@ -1168,18 +1812,25 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({ token, locale, t, vo
               onClick={() => {
                 if (voice.isRecording) {
                   voice.stopRecording();
+                  promptTextareaRef.current?.focus();
                 } else {
                   const targetPane = activePaneId;
+                  dictationBaseDraftRef.current = {
+                    paneId: targetPane,
+                    text: draftPrompts[targetPane].trim(),
+                  };
                   voice.startRecording((transcript) => {
-                    const currentText = draftPrompts[targetPane].trim();
-                    if (!currentText) {
-                      handleRunPrompt(targetPane, transcript);
-                    } else {
-                      setDraftPrompts((prev) => ({
-                        ...prev,
-                        [targetPane]: `${prev[targetPane].trim()} ${transcript}`,
-                      }));
-                    }
+                    const { paneId, text: prefix } = dictationBaseDraftRef.current;
+                    setDraftPrompts((prev) => ({
+                      ...prev,
+                      [paneId]: prefix ? `${prefix} ${transcript}` : transcript,
+                    }));
+                    window.requestAnimationFrame(() => {
+                      const el = promptTextareaRef.current;
+                      if (el) {
+                        el.scrollTop = el.scrollHeight;
+                      }
+                    });
                   });
                 }
               }}
@@ -1210,7 +1861,8 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({ token, locale, t, vo
             </button>
 
             <textarea
-              rows={1}
+              ref={promptTextareaRef}
+              rows={voice.isRecording || activeDraft.includes('\n') || activeDraft.length > 70 ? 2 : 1}
               value={activeDraft}
               onChange={(e) =>
                 setDraftPrompts((prev) => ({
@@ -1240,7 +1892,7 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({ token, locale, t, vo
             ) : (
               <button
                 type="submit"
-                disabled={!activeDraft.trim() || activePane.isUploading || voice.isRecording || voice.isTranscribing}
+                disabled={!activeDraft.trim() || activePane.isUploading || voice.isTranscribing}
                 className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 min-h-[44px] rounded-xl bg-[#8A003C] text-white text-xs sm:text-sm font-medium hover:bg-[#00B8D4] hover:text-[#1A1A1D] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Send className="w-4 h-4" aria-hidden="true" />

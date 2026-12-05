@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { AlertCircle, CheckCircle2, ShieldCheck, SlidersHorizontal } from 'lucide-react';
 import { PlanId, TranslationBundle } from '../i18n/translations';
 import { apiRequest } from '../lib/api';
+import { notifyWorkspaceUpdated } from '../lib/workspaceBridge';
 
 interface PricingSectionProps {
   t: TranslationBundle['pricing'];
@@ -49,6 +50,7 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
       onSelectPlan?.(planId);
       onPlanSaved?.(planId);
       setNotice(t.planUpdatedNotice);
+      notifyWorkspaceUpdated('plan');
     } catch (err) {
       setError((err as Error).message);
     } finally {

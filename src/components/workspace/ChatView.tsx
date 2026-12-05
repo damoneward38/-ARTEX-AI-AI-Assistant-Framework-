@@ -6,19 +6,36 @@ import {
   Mic,
   MicOff,
   Send,
+  Sparkles,
   Square,
+  Trash2,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { Locale, TranslationBundle } from '../../i18n/translations';
-import { apiRequest, VoiceName } from '../../lib/api';
-import { useVoiceControls } from '../../lib/useVoiceControls';
+import { apiRequest, VoiceName, WorkspaceAction } from '../../lib/api';
+import {
+  ARTEXLocalOllama,
+  isLocalOllamaBridgeSelected,
+  sendToARTEXLocalModel,
+} from '../../lib/localOllama';
+import type { VoiceControls } from '../../lib/useVoiceControls';
+import {
+  dispatchWorkspaceActions,
+  loadUserDraft,
+  notifyWorkspaceUpdated,
+  saveUserDraft,
+  subscribeWorkspaceAction,
+  subscribeWorkspaceUpdated,
+} from '../../lib/workspaceBridge';
 import { ContinuousVoiceBar } from './ContinuousVoiceBar';
 
 interface ConversationSummary {
   id: string;
   title: string;
   created_at: string;
+  message_count?: number;
+  last_message_preview?: string | null;
 }
 
 interface ChatMessage {
@@ -31,39 +48,75 @@ interface ChatMessage {
 
 interface ChatViewProps {
   token: string;
+  userId?: string;
   locale: Locale;
   t: TranslationBundle['chat'];
   voiceT: TranslationBundle['voice'];
+  templates: TranslationBundle['templates'];
+  deleteLabel: string;
+  voice: VoiceControls;
+  isVoiceTarget?: boolean;
+  isActive?: boolean;
 }
 
-export const ChatView: React.FC<ChatViewProps> = ({ token, locale, t, voiceT }) => {
+interface ChatDraft {
+  activeConversationId: string | null;
+  provider: 'gemini' | 'openai' | 'anthropic' | 'ollama';
+  model: string;
+  prompt: string;
+}
+
+export const ChatView: React.FC<ChatViewProps> = ({
+  token,
+  userId,
+  locale,
+  t,
+  voiceT,
+  templates,
+  deleteLabel,
+  voice,
+  isVoiceTarget,
+  isActive = true,
+}) => {
+  const initialDraft = loadUserDraft<ChatDraft>(userId, 'chat_state', {
+    activeConversationId: null,
+    provider: 'gemini',
+    model: '',
+    prompt: '',
+  });
+
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
-  const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(
+    initialDraft.activeConversationId
+  );
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [provider, setProvider] = useState<'gemini' | 'openai' | 'anthropic' | 'ollama'>('gemini');
-  const [model, setModel] = useState('');
-  const [prompt, setPrompt] = useState('');
+  const [provider, setProvider] = useState<'gemini' | 'openai' | 'anthropic' | 'ollama'>(
+    initialDraft.provider || 'gemini'
+  );
+  const [model, setModel] = useState(initialDraft.model || '');
+  const [prompt, setPrompt] = useState(initialDraft.prompt || '');
   const [sending, setSending] = useState(false);
+  const [showTemplates, setShowTemplates] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const voice = useVoiceControls({ token, locale });
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
+  const isVoiceTargetRef = useRef(isVoiceTarget ?? isActive);
+  isVoiceTargetRef.current = isVoiceTarget ?? isActive;
+
   const voiceRef = useRef(voice);
   voiceRef.current = voice;
   const autoSpeakRef = useRef(voice.autoSpeak);
   autoSpeakRef.current = voice.autoSpeak;
 
-  const loadConversations = async () => {
-    try {
-      const list = await apiRequest<ConversationSummary[]>('/conversations', token);
-      setConversations(Array.isArray(list) ? list : []);
-    } catch (err) {
-      setError((err as Error).message);
-    }
-  };
-
   useEffect(() => {
-    loadConversations();
-  }, [token]);
+    saveUserDraft<ChatDraft>(userId, 'chat_state', {
+      activeConversationId,
+      provider,
+      model,
+      prompt,
+    });
+  }, [userId, activeConversationId, provider, model, prompt]);
 
   const selectConversation = async (id: string) => {
     setError(null);
@@ -79,13 +132,80 @@ export const ChatView: React.FC<ChatViewProps> = ({ token, locale, t, voiceT }) 
     }
   };
 
+  const loadConversations = async (hydrateIfMissing = false) => {
+    try {
+      const list = await apiRequest<ConversationSummary[]>('/conversations', token);
+      const safeList = Array.isArray(list) ? list : [];
+      setConversations(safeList);
+      if (hydrateIfMissing && safeList.length > 0) {
+        const currentId = activeConversationId;
+        if (currentId && safeList.some((c) => c.id === currentId)) {
+          await selectConversation(currentId);
+        } else if (!currentId && safeList[0]) {
+          await selectConversation(safeList[0].id);
+        }
+      } else if (activeConversationId && safeList.some((c) => c.id === activeConversationId)) {
+        // Hydrate restored conversation on reload if messages haven't loaded yet
+        if (messages.length === 0) {
+          await selectConversation(activeConversationId);
+        }
+      }
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  useEffect(() => {
+    void loadConversations(true);
+  }, [token]);
+
+  useEffect(() => {
+    const unsubUpdated = subscribeWorkspaceUpdated((scope) => {
+      if (scope === 'conversations' || scope === 'all') {
+        void loadConversations(false);
+      }
+    });
+
+    const unsubAction = subscribeWorkspaceAction((action) => {
+      if (action.type === 'fill_form' && action.target === 'chat_prompt') {
+        const f = action.fields || {};
+        if (typeof f.prompt === 'string') setPrompt(f.prompt);
+      } else if (action.type === 'open_conversation' && action.target === 'chat') {
+        void selectConversation(action.conversationId);
+      }
+    });
+
+    return () => {
+      unsubUpdated();
+      unsubAction();
+    };
+  }, [token]);
+
   const handleNewChat = () => {
     setActiveConversationId(null);
     setMessages([]);
     setError(null);
   };
 
+  const handleDeleteConversation = async (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setError(null);
+    try {
+      await apiRequest(`/conversations/${id}`, token, { method: 'DELETE' });
+      if (activeConversationId === id) {
+        setActiveConversationId(null);
+        setMessages([]);
+      }
+      await loadConversations(false);
+      notifyWorkspaceUpdated('conversations');
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
   const queuedVoiceMessagesRef = useRef<string[]>([]);
+  const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const dictationBasePromptRef = useRef('');
 
   const sendPromptText = async (
     rawText: string,
@@ -109,39 +229,99 @@ export const ChatView: React.FC<ChatViewProps> = ({ token, locale, t, voiceT }) 
     voiceRef.current.notifyContinuousProcessing();
 
     try {
-      const res = await apiRequest<{
-        conversationId: string;
-        provider: string;
-        model: string;
-        answer: string;
-      }>('/chat', token, {
-        method: 'POST',
-        body: JSON.stringify({
+      let resolvedConvId = activeConversationId || '';
+      let resolvedProvider = provider;
+      let resolvedModel = model.trim();
+      let resolvedAnswer = '';
+      let resolvedActions: WorkspaceAction[] = [];
+
+      if (provider === 'ollama' && isLocalOllamaBridgeSelected()) {
+        const localRes = await sendToARTEXLocalModel({
           prompt: currentPrompt,
-          provider,
-          model: model.trim() || undefined,
-          conversationId: activeConversationId || undefined,
-        }),
-      });
+          history: messages.slice(-14).map((m) => ({
+            role: m.role,
+            content: m.content,
+          })),
+          model: model.trim() || ARTEXLocalOllama.defaultModel,
+        });
+        resolvedProvider = 'ollama';
+        resolvedModel = localRes.model || model.trim() || ARTEXLocalOllama.defaultModel;
+        resolvedAnswer = localRes.response;
+
+        try {
+          const saved = await apiRequest<{ conversationId: string }>(
+            '/conversations/record-local-turn',
+            token,
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                conversationId: activeConversationId || undefined,
+                prompt: currentPrompt,
+                answer: resolvedAnswer,
+                provider: 'ollama',
+                model: resolvedModel,
+              }),
+            }
+          );
+          if (saved?.conversationId) {
+            resolvedConvId = saved.conversationId;
+          }
+        } catch {
+          // Local offline inference succeeded even if workspace persistence request failed
+        }
+      } else {
+        const res = await apiRequest<{
+          conversationId: string;
+          provider: string;
+          model: string;
+          answer: string;
+          actions?: WorkspaceAction[];
+        }>('/chat', token, {
+          method: 'POST',
+          body: JSON.stringify({
+            prompt: currentPrompt,
+            provider,
+            model: model.trim() || undefined,
+            conversationId: activeConversationId || undefined,
+            ...(options.fromVoice ? { voiceMode: true } : {}),
+            workspaceContext: {
+              activeTab: isActiveRef.current ? 'chat' : 'work',
+              draftPrompt: prompt,
+            },
+          }),
+        });
+        resolvedConvId = res.conversationId;
+        resolvedProvider = res.provider as typeof provider;
+        resolvedModel = res.model;
+        resolvedAnswer = res.answer;
+        resolvedActions = res.actions || [];
+      }
 
       const msgAudioId = `chat-${Date.now()}`;
-      setActiveConversationId(res.conversationId);
+      if (resolvedConvId) {
+        setActiveConversationId(resolvedConvId);
+      }
       setMessages((prev) => [
         ...prev,
-        { role: 'user', content: currentPrompt, provider: res.provider, model: res.model },
-        { role: 'assistant', content: res.answer, provider: res.provider, model: res.model },
+        { role: 'user', content: currentPrompt, provider: resolvedProvider, model: resolvedModel },
+        { role: 'assistant', content: resolvedAnswer, provider: resolvedProvider, model: resolvedModel },
       ]);
       setPrompt('');
-      loadConversations();
+      void loadConversations(false);
+      notifyWorkspaceUpdated('conversations');
+
+      if (resolvedActions.length) {
+        dispatchWorkspaceActions(resolvedActions);
+      }
 
       if (options.fromVoice) {
         window.dispatchEvent(
           new CustomEvent<{ text: string; messageId?: string }>('artix:reply', {
-            detail: { text: res.answer, messageId: msgAudioId },
+            detail: { text: resolvedAnswer, messageId: msgAudioId },
           })
         );
       } else if (autoSpeakRef.current) {
-        voiceRef.current.speakText(res.answer, msgAudioId);
+        voiceRef.current.speakText(resolvedAnswer, msgAudioId);
       } else {
         voiceRef.current.notifyContinuousIdle();
       }
@@ -169,6 +349,7 @@ export const ChatView: React.FC<ChatViewProps> = ({ token, locale, t, voiceT }) 
     let active = true;
 
     function handleVoiceMessage(event: Event) {
+      if (!isVoiceTargetRef.current) return;
       const custom = event as CustomEvent<{ text?: string } | string>;
       const raw =
         typeof custom.detail === 'string' ? custom.detail : custom.detail?.text;
@@ -186,6 +367,9 @@ export const ChatView: React.FC<ChatViewProps> = ({ token, locale, t, voiceT }) 
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (voice.isRecording) {
+      voice.stopRecording({ skipTranscribe: Boolean(prompt.trim()) });
+    }
     await sendPromptText(prompt);
   };
 
@@ -263,31 +447,48 @@ export const ChatView: React.FC<ChatViewProps> = ({ token, locale, t, voiceT }) 
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Conversation History */}
-        <div className="lg:col-span-4 bg-[#232327] border border-white/10 rounded-xl p-4">
-          <h2 className="text-xs font-medium text-[#B39DDB] mb-3">
+        <div className="lg:col-span-4 bg-[var(--surface)] border border-white/10 rounded-xl p-4">
+          <h2 className="text-xs font-medium text-[var(--accent-3)] mb-3">
             {t.conversationsTitle}
           </h2>
           {!Array.isArray(conversations) || conversations.length === 0 ? (
-            <p className="text-xs text-[#E0E0E0]/60 py-4">{t.emptyConversations}</p>
+            <p className="text-xs text-[var(--text)]/60 py-4">{t.emptyConversations}</p>
           ) : (
             <ul className="space-y-1.5 max-h-[460px] overflow-y-auto">
               {conversations.map((conv) => {
                 const active = conv.id === activeConversationId;
                 return (
-                  <li key={conv.id}>
+                  <li key={conv.id} className="group flex items-stretch gap-1">
                     <button
                       type="button"
                       onClick={() => selectConversation(conv.id)}
-                      className={`w-full text-start px-3 py-2.5 rounded-lg text-xs transition-colors cursor-pointer ${
+                      className={`flex-1 min-w-0 text-start px-3 py-2.5 rounded-lg text-xs transition-colors cursor-pointer ${
                         active
-                          ? 'bg-[#00B8D4]/15 text-[#00B8D4] border border-[#00B8D4]/30'
-                          : 'text-[#E0E0E0]/85 hover:bg-white/[0.04] border border-transparent'
+                          ? 'bg-[var(--accent-1)]/15 text-[var(--accent-1)] border border-[var(--accent-1)]/30'
+                          : 'text-[var(--text)]/85 hover:bg-white/[0.04] border border-transparent'
                       }`}
                     >
                       <div className="font-medium truncate">{conv.title}</div>
-                      <div className="font-mono-tabular text-[11px] text-[#E0E0E0]/50 mt-0.5">
-                        {new Date(conv.created_at).toLocaleDateString()}
+                      {conv.last_message_preview && (
+                        <div className="text-[11px] text-[var(--text)]/55 truncate mt-0.5">
+                          {conv.last_message_preview}
+                        </div>
+                      )}
+                      <div className="font-mono-tabular text-[11px] text-[var(--text)]/45 mt-0.5 flex items-center justify-between">
+                        <span>{new Date(conv.created_at).toLocaleDateString()}</span>
+                        {typeof conv.message_count === 'number' && (
+                          <span>{conv.message_count} msg</span>
+                        )}
                       </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => handleDeleteConversation(conv.id, e)}
+                      aria-label={deleteLabel}
+                      title={deleteLabel}
+                      className="px-2 rounded-lg text-[var(--text)]/45 hover:text-[#FF80AB] hover:bg-white/[0.04] transition-colors cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                     </button>
                   </li>
                 );
@@ -297,7 +498,7 @@ export const ChatView: React.FC<ChatViewProps> = ({ token, locale, t, voiceT }) 
         </div>
 
         {/* Message Thread + Composer */}
-        <div className="lg:col-span-8 bg-[#232327] border border-white/10 rounded-xl p-5 flex flex-col gap-5">
+        <div className="lg:col-span-8 bg-[var(--surface)] border border-white/10 rounded-xl p-5 flex flex-col gap-5">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 border-b border-white/10 pb-4">
             <div>
               <label className="block text-xs text-[#B39DDB] mb-1.5">
@@ -327,9 +528,18 @@ export const ChatView: React.FC<ChatViewProps> = ({ token, locale, t, voiceT }) 
                 dir="ltr"
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
-                placeholder={t.modelPlaceholder}
+                placeholder={
+                  provider === 'ollama' && isLocalOllamaBridgeSelected()
+                    ? ARTEXLocalOllama.defaultModel
+                    : t.modelPlaceholder
+                }
                 className="w-full px-3 py-2 min-h-[40px] rounded-lg bg-[#1A1A1D] border border-white/15 text-sm text-[#E0E0E0] placeholder:text-[#E0E0E0]/40 focus:outline-none focus:border-[#00B8D4]"
               />
+              {provider === 'ollama' && isLocalOllamaBridgeSelected() && (
+                <p className="mt-1.5 text-[11px] font-mono-tabular text-[#00B8D4]">
+                  Local Bridge: 127.0.0.1:11435 · Offline Only (No cloud fallback)
+                </p>
+              )}
             </div>
           </div>
 
@@ -415,12 +625,54 @@ export const ChatView: React.FC<ChatViewProps> = ({ token, locale, t, voiceT }) 
           )}
 
           <form onSubmit={handleSend} className="space-y-3 border-t border-white/10 pt-4">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowTemplates((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    showTemplates
+                      ? 'border-[var(--accent-1)] bg-[var(--accent-1)]/15 text-[var(--accent-1)]'
+                      : 'border-white/15 bg-[var(--bg)] text-[var(--accent-3)] hover:border-[var(--accent-1)] hover:text-[var(--text)]'
+                  }`}
+                >
+                  <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{templates.toggleBtn}</span>
+                </button>
+                {showTemplates && (
+                  <span className="text-[11px] text-[var(--text)]/55 truncate">
+                    {templates.heading}
+                  </span>
+                )}
+              </div>
+
+              {showTemplates && (
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                  {templates.items.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setPrompt(item.prompt);
+                        setShowTemplates(false);
+                        window.requestAnimationFrame(() => promptTextareaRef.current?.focus());
+                      }}
+                      className="text-start px-3 py-2 rounded-lg border border-white/10 bg-[var(--bg)] hover:border-[var(--accent-1)] text-xs font-medium text-[var(--text)] transition-colors cursor-pointer truncate"
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
             <textarea
+              ref={promptTextareaRef}
               rows={3}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               placeholder={t.promptPlaceholder}
-              className="w-full px-3.5 py-2.5 rounded-lg bg-[#1A1A1D] border border-white/15 text-sm text-[#E0E0E0] placeholder:text-[#E0E0E0]/40 focus:outline-none focus:border-[#00B8D4] resize-y"
+              className="w-full px-3.5 py-2.5 rounded-lg bg-[var(--bg)] border border-white/15 text-sm text-[var(--text)] placeholder:text-[var(--text)]/40 focus:outline-none focus:border-[var(--accent-1)] resize-y"
             />
             <div className="flex flex-wrap items-center justify-end gap-2.5">
               <button
@@ -429,25 +681,30 @@ export const ChatView: React.FC<ChatViewProps> = ({ token, locale, t, voiceT }) 
                 onClick={() => {
                   if (voice.isRecording) {
                     voice.stopRecording();
+                    promptTextareaRef.current?.focus();
                   } else {
+                    dictationBasePromptRef.current = prompt.trim();
                     voice.startRecording((transcript) => {
-                      if (!prompt.trim()) {
-                        sendPromptText(transcript);
-                      } else {
-                        setPrompt((prev) => `${prev.trim()} ${transcript}`);
-                      }
+                      const prefix = dictationBasePromptRef.current;
+                      setPrompt(prefix ? `${prefix} ${transcript}` : transcript);
+                      window.requestAnimationFrame(() => {
+                        const el = promptTextareaRef.current;
+                        if (el) {
+                          el.scrollTop = el.scrollHeight;
+                        }
+                      });
                     });
                   }
                 }}
-                className={`inline-flex items-center gap-2 px-4 py-2.5 min-h-[42px] rounded-lg border text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                className={`inline-flex items-center gap-2 px-4 py-2.5 min-h-[42px] rounded-lg border text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50 ${
                   voice.isRecording
-                    ? 'border-[#8A003C] bg-[#8A003C] text-white ring-2 ring-[#8A003C]/50'
-                    : 'border-white/15 bg-[#1A1A1D] text-[#E0E0E0] hover:border-[#00B8D4] hover:text-[#00B8D4]'
+                    ? 'border-[var(--accent-2)] bg-[var(--accent-2)] text-white ring-2 ring-[var(--accent-2)]/50'
+                    : 'border-white/15 bg-[var(--bg)] text-[var(--text)] hover:border-[var(--accent-1)] hover:text-[var(--accent-1)]'
                 }`}
               >
                 {voice.isTranscribing ? (
                   <>
-                    <Loader2 className="w-4 h-4 animate-spin text-[#00B8D4]" aria-hidden="true" />
+                    <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-1)]" aria-hidden="true" />
                     <span>{voiceT.transcribing}</span>
                   </>
                 ) : voice.isRecording ? (
@@ -459,7 +716,7 @@ export const ChatView: React.FC<ChatViewProps> = ({ token, locale, t, voiceT }) 
                   </>
                 ) : (
                   <>
-                    <Mic className="w-4 h-4 text-[#00B8D4]" aria-hidden="true" />
+                    <Mic className="w-4 h-4 text-[var(--accent-1)]" aria-hidden="true" />
                     <span>{voiceT.micStart}</span>
                   </>
                 )}
@@ -467,8 +724,8 @@ export const ChatView: React.FC<ChatViewProps> = ({ token, locale, t, voiceT }) 
 
               <button
                 type="submit"
-                disabled={sending || !prompt.trim() || voice.isRecording || voice.isTranscribing}
-                className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[42px] rounded-lg bg-[#8A003C] text-white text-sm font-medium hover:bg-[#00B8D4] hover:text-[#1A1A1D] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+                disabled={sending || !prompt.trim() || voice.isTranscribing}
+                className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[42px] rounded-lg bg-[var(--accent-2)] text-white text-sm font-medium hover:bg-[var(--accent-1)] hover:text-[#141417] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Send className="w-4 h-4" aria-hidden="true" />
                 <span>{sending ? t.sendingBtn : t.sendBtn}</span>

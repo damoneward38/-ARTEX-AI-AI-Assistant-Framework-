@@ -1,7 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { AlertCircle, Database, Search, Trash2 } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Database, Search, Trash2 } from 'lucide-react';
 import { TranslationBundle } from '../../i18n/translations';
 import { apiRequest } from '../../lib/api';
+import {
+  loadUserDraft,
+  notifyWorkspaceUpdated,
+  saveUserDraft,
+  subscribeWorkspaceAction,
+  subscribeWorkspaceUpdated,
+} from '../../lib/workspaceBridge';
 
 interface MemoryRecord {
   id: string;
@@ -12,17 +19,33 @@ interface MemoryRecord {
 
 interface MemoryViewProps {
   token: string;
+  userId?: string;
   t: TranslationBundle['memory'];
 }
 
-export const MemoryView: React.FC<MemoryViewProps> = ({ token, t }) => {
+interface MemoryDraft {
+  content: string;
+  scope: 'private' | 'shared';
+}
+
+export const MemoryView: React.FC<MemoryViewProps> = ({ token, userId, t }) => {
   const [memories, setMemories] = useState<MemoryRecord[]>([]);
-  const [content, setContent] = useState('');
-  const [scope, setScope] = useState<'private' | 'shared'>('private');
+  const [content, setContent] = useState(() =>
+    loadUserDraft<MemoryDraft>(userId, 'memory_form', { content: '', scope: 'private' })
+      .content
+  );
+  const [scope, setScope] = useState<'private' | 'shared'>(() =>
+    loadUserDraft<MemoryDraft>(userId, 'memory_form', { content: '', scope: 'private' }).scope
+  );
   const [query, setQuery] = useState('');
   const [searching, setSearching] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    saveUserDraft<MemoryDraft>(userId, 'memory_form', { content, scope });
+  }, [userId, content, scope]);
 
   const loadMemories = async () => {
     setError(null);
@@ -38,11 +61,34 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ token, t }) => {
     loadMemories();
   }, [token]);
 
+  useEffect(() => {
+    const unsubUpdated = subscribeWorkspaceUpdated((updatedScope) => {
+      if (updatedScope === 'memories' || updatedScope === 'all') {
+        void loadMemories();
+      }
+    });
+
+    const unsubAction = subscribeWorkspaceAction((action) => {
+      if (action.type === 'fill_form' && action.target === 'memory') {
+        const f = action.fields || {};
+        setNotice(null);
+        if (typeof f.content === 'string') setContent(f.content);
+        if (f.scope === 'private' || f.scope === 'shared') setScope(f.scope);
+      }
+    });
+
+    return () => {
+      unsubUpdated();
+      unsubAction();
+    };
+  }, [token]);
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!content.trim()) return;
     setSaving(true);
     setError(null);
+    setNotice(null);
     try {
       await apiRequest('/memory', token, {
         method: 'POST',
@@ -50,7 +96,9 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ token, t }) => {
       });
       setContent('');
       setQuery('');
+      setNotice(t.savedNotice);
       await loadMemories();
+      notifyWorkspaceUpdated('memories');
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -84,6 +132,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ token, t }) => {
     try {
       await apiRequest(`/memory/${id}`, token, { method: 'DELETE' });
       setMemories((prev) => prev.filter((item) => item.id !== id));
+      notifyWorkspaceUpdated('memories');
     } catch (err) {
       setError((err as Error).message);
     }
@@ -95,6 +144,16 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ token, t }) => {
         <h1 className="font-display text-2xl font-bold text-[#E0E0E0]">{t.title}</h1>
         <p className="text-sm text-[#B39DDB] mt-1">{t.subtitle}</p>
       </div>
+
+      {notice && (
+        <div
+          role="status"
+          className="flex items-center gap-2 rounded-lg border border-[#00B8D4]/40 bg-[#00B8D4]/10 p-3 text-xs text-[#E0E0E0]"
+        >
+          <CheckCircle2 className="w-4 h-4 text-[#00B8D4] shrink-0" aria-hidden="true" />
+          <span>{notice}</span>
+        </div>
+      )}
 
       {error && (
         <div

@@ -32,6 +32,14 @@ export function loadPluginPlaybook(pluginId: PluginId): string {
   }
 
   const plugin = PLUGINS[pluginId];
+  if (!plugin.playbookFile) {
+    const synthesized = `${plugin.nameEn} (${plugin.category}): ${plugin.summaryEn}\nPhases:\n${plugin.phases
+      .map((ph) => `- ${ph.titleEn}: ${ph.objectiveEn}`)
+      .join("\n")}`;
+    playbookCache.set(pluginId, synthesized);
+    return synthesized;
+  }
+
   const resolved = path.resolve(PLAYBOOKS_ROOT, plugin.playbookFile);
   if (!resolved.startsWith(PLAYBOOKS_ROOT + path.sep)) {
     throw new Error(`Invalid playbook path for plugin ${pluginId}`);
@@ -100,6 +108,105 @@ export function selectPluginsForRequest(options: {
   }
   if (/\b(third[- ]?party|package\.json|requirements\.txt|dependency|npm|pip|gist|github|supply[- ]?chain|sha256)\b/.test(haystack)) {
     matched.add("third-party-code-review");
+  }
+  if (/\b(hostname|zone transfer|ct log|certificate transparency|unlisted subdomain)\b/.test(haystack)) {
+    matched.add("active-network-suggester");
+  }
+  if (/\b(asr|san|passive tls|threat[- ]?intel)\b/.test(haystack)) {
+    matched.add("passive-asr-awareness");
+  }
+  if (/\b(serverless|lambda|cloud function|cloud run|faas|cloudtrail|cloudwatch)\b/.test(haystack)) {
+    matched.add("serverless-recon");
+  }
+  if (/\b(iam|role|catch[- ]?all|privilege escalation|passrole|trust policy)\b/.test(haystack)) {
+    matched.add("weak-iam-chainer");
+  }
+  if (/\b(graphql|schema|introspection|apollo|depth limit)\b/.test(haystack)) {
+    matched.add("graphql-schema-analyzer");
+  }
+  if (/\b(websocket|wss?:\/\/|cswsh|socket\.io|ws)\b/.test(haystack)) {
+    matched.add("websocket-dedunder");
+  }
+  if (/\b(odata|\$expand|\$filter|rfc 8607)\b/.test(haystack)) {
+    matched.add("odata-units");
+  }
+  if (/\b(ssh|sshd|authorized_keys|port 22|weak key)\b/.test(haystack)) {
+    matched.add("ssh-inspector");
+  }
+  if (/\b(sast|sarif|sonar|c\+\+|rust|golang|static analy)\b/.test(haystack)) {
+    matched.add("multi-lang-static-analyzer");
+  }
+  if (/\b(dsn|connection string|postgres:\/\/|mysql:\/\/|mongodb|db password|database cred)\b/.test(haystack)) {
+    matched.add("database-credentials-leak");
+  }
+  if (/\b(sbom|sigstore|cosign|pgp|checksum|package integrity)\b/.test(haystack)) {
+    matched.add("binary-package-integrity");
+  }
+  if (/\b(2fa|lockfile|typosquat|maintainer)\b/.test(haystack)) {
+    matched.add("dependency-2fa-validator");
+  }
+  if (/\b(ssl|tls|hsts|ocsp|cipher|forward secrecy)\b/.test(haystack)) {
+    matched.add("ssl-tls-best-practice");
+  }
+  if (/\b(bucket|s3|gcs|blob|public acl|kms|storage)\b/.test(haystack)) {
+    matched.add("cloud-storage-bucket-analyser");
+  }
+  if (/\b(fuzz|fuzzer|5xx|malformed json|dynamic api)\b/.test(haystack)) {
+    matched.add("dynamic-api-fuzzer");
+  }
+  if (/\b(xss|innerhtml|dangerouslysetinnerhtml|dompurify|csp|cross[- ]?site scripting)\b/.test(haystack)) {
+    matched.add("client-side-xss-patcher");
+  }
+  if (/\b(dockerfile|container|seccomp|distroless|rootless|readonlyrootfilesystem)\b/.test(haystack)) {
+    matched.add("container-runtime-hardening");
+  }
+  if (/\b(cloudflare|wrangler|edge worker|workers\.dev)\b/.test(haystack)) {
+    matched.add("cloudflare-worker-auditor");
+  }
+  if (/\b(rego|opa|policy[- ]?as[- ]?code|firestore\.rules|policy encoder)\b/.test(haystack)) {
+    matched.add("policy-encoder");
+  }
+  if (/\b(incident|containment|runbook|forensic|breach|postmortem)\b/.test(haystack)) {
+    matched.add("incident-response-orchestrator");
+  }
+  if (/\b(soc ?2|iso ?27001|gdpr|hipaa|asvs|compliance|control matrix)\b/.test(haystack)) {
+    matched.add("compliance-reporter");
+  }
+  if (/\b(masking|redact|pii|phi|pci|anonymize)\b/.test(haystack)) {
+    matched.add("data-masking-scanner");
+  }
+  if (/\b(secrets hygiene|secret rotation|\.env|api key lifecycle)\b/.test(haystack)) {
+    matched.add("secrets-hygiene-analyser");
+  }
+  if (/\b(kubernetes|k8s|helm|networkpolicy|pod security|clusterrole)\b/.test(haystack)) {
+    matched.add("k8s-hardening-evaluator");
+  }
+  if (/\b(vpc|flow[- ]?log|lateral movement|east[- ]?west|egress)\b/.test(haystack)) {
+    matched.add("vpc-flow-log-miner");
+  }
+  if (/\b(tls ticket|acme|cert renewal|expir)\b/.test(haystack)) {
+    matched.add("tls-ticket-responder");
+  }
+  if (/\b(ftp|telnet|smbv1|sslv3|obsolete protocol|cleartext|md5|sha1)\b/.test(haystack)) {
+    matched.add("obsolete-protocol-ripper");
+  }
+  if (/\b(header|cors|helmet|nosniff|referrer-policy|x-frame-options)\b/.test(haystack)) {
+    matched.add("static-header-checker");
+  }
+  if (/\b(ci\/cd|github actions|pipeline gate|release gate|pre-merge)\b/.test(haystack)) {
+    matched.add("pipeline-gatekeeper");
+  }
+  if (/\b(chaos|fault injection|resilience|backoff|429)\b/.test(haystack)) {
+    matched.add("chaos-injection-engine");
+  }
+  if (/\b(threat map|topology|hotspot|exposure map)\b/.test(haystack)) {
+    matched.add("live-threat-map");
+  }
+  if (/\b(cvss|epss|impact score|blast[- ]?radius|forecast)\b/.test(haystack)) {
+    matched.add("impact-score-forecast");
+  }
+  if (/\b(remediation plan|sprint ticket|fix plan|remediate)\b/.test(haystack)) {
+    matched.add("automated-remediation-planner");
   }
 
   if (matched.size === 0) {

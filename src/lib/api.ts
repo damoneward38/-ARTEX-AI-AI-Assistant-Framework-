@@ -5,7 +5,11 @@ import type {
   PluginDefinition,
   PluginId,
   UploadedDocumentMeta,
+  WorkspaceAction,
+  WorkspaceClientContext,
 } from '../shared/plugins';
+
+export type { WorkspaceAction, WorkspaceClientContext };
 
 function extractCleanErrorMessage(raw: string): string {
   const trimmed = raw.trim();
@@ -34,10 +38,12 @@ function extractCleanErrorMessage(raw: string): string {
 export async function apiRequest<T>(
   path: string,
   token: string | null,
-  options: RequestInit = {}
+  options: RequestInit = {},
+  attempt = 0
 ): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'X-Requested-With': 'ARTEX-AI',
     ...(options.headers as Record<string, string> | undefined),
   };
 
@@ -47,21 +53,40 @@ export async function apiRequest<T>(
 
   const response = await fetch(`/api/v1${path}`, {
     ...options,
+    credentials: 'include',
     headers,
   });
+
+  if (response.status === 401 && !path.startsWith('/auth/')) {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('artix:auth-expired'));
+    }
+  }
 
   if (response.status === 204) {
     return null as T;
   }
 
   const rawText = await response.text();
+  const trimmed = rawText.trim();
+  const looksLikeHtml = trimmed.startsWith('<!') || trimmed.startsWith('<html');
+
+  if (looksLikeHtml && attempt === 0) {
+    await new Promise((r) => setTimeout(r, 450));
+    return apiRequest<T>(path, token, options, 1);
+  }
+
   let payload: unknown = {};
   if (rawText) {
     try {
       payload = JSON.parse(rawText);
     } catch {
       if (response.ok) {
-        throw new Error('Unexpected response format from server. Please refresh and try again.');
+        throw new Error(
+          looksLikeHtml
+            ? 'Server is reconnecting. Please wait a moment and try again.'
+            : 'Unexpected response format from server. Please refresh and try again.'
+        );
       }
       payload = { message: response.statusText || 'Request failed' };
     }
@@ -147,6 +172,8 @@ export interface StreamPipelineInput {
   provider?: 'gemini' | 'openai' | 'anthropic' | 'ollama';
   model?: string;
   locale: 'en' | 'he';
+  voiceMode?: boolean;
+  workspaceContext?: WorkspaceClientContext;
   signal?: AbortSignal;
   onEvent: (event: PipelineSSEEvent) => void;
 }
@@ -162,14 +189,18 @@ export async function streamPipelineRun({
   provider = 'gemini',
   model,
   locale,
+  voiceMode = false,
+  workspaceContext,
   signal,
   onEvent,
 }: StreamPipelineInput): Promise<void> {
   const response = await fetch('/api/v1/pipelines/run-stream', {
     method: 'POST',
+    credentials: 'include',
     signal,
     headers: {
       'Content-Type': 'application/json',
+      'X-Requested-With': 'ARTEX-AI',
       Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify({
@@ -182,8 +213,14 @@ export async function streamPipelineRun({
       provider,
       ...(model?.trim() ? { model: model.trim() } : {}),
       locale,
+      ...(voiceMode ? { voiceMode: true } : {}),
+      ...(workspaceContext ? { workspaceContext } : {}),
     }),
   });
+
+  if (response.status === 401 && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('artix:auth-expired'));
+  }
 
   if (!response.ok) {
     const errPayload = await response.json().catch(() => ({}));
@@ -192,6 +229,11 @@ export async function streamPipelineRun({
       (errPayload as { error?: string }).error ||
       response.statusText;
     throw new Error(extractCleanErrorMessage(rawMsg));
+  }
+
+  const ct = response.headers.get('content-type') || '';
+  if (ct.includes('text/html')) {
+    throw new Error('Server is reconnecting. Please wait a moment and try again.');
   }
 
   if (!response.body) {
@@ -247,13 +289,22 @@ export async function transcribeAudio(
   });
 }
 
+export interface SynthesizeSpeechResponse {
+  audioBase64: string | null;
+  mimeType: string | null;
+  voiceName: VoiceName;
+  fallback?: 'browser';
+  reason?: string;
+  retryAfterMs?: number;
+}
+
 export async function synthesizeSpeech(
   token: string,
   text: string,
   voiceName: VoiceName,
   locale: 'en' | 'he'
-): Promise<{ audioBase64: string; mimeType: string; voiceName: VoiceName }> {
-  return apiRequest<{ audioBase64: string; mimeType: string; voiceName: VoiceName }>(
+): Promise<SynthesizeSpeechResponse> {
+  return apiRequest<SynthesizeSpeechResponse>(
     '/audio/speak',
     token,
     {
