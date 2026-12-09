@@ -92,6 +92,22 @@ export interface WorkspaceBackupDocument {
   createdAt: string;
 }
 
+export interface NativeHubBackupBundle {
+  organizations: Array<Record<string, unknown>>;
+  contacts: Array<Record<string, unknown>>;
+  pipelines: Array<Record<string, unknown>>;
+  deals: Array<Record<string, unknown>>;
+  products: Array<Record<string, unknown>>;
+  invoices: Array<Record<string, unknown>>;
+  recurringPlans: Array<Record<string, unknown>>;
+  contracts: Array<Record<string, unknown>>;
+  engagements: Array<Record<string, unknown>>;
+  findings: Array<Record<string, unknown>>;
+  communications: Array<Record<string, unknown>>;
+  schedulerJobs: Array<Record<string, unknown>>;
+  integrationSettings: Array<Record<string, unknown>>;
+}
+
 export interface WorkspaceBackupBundle {
   version: 1;
   exportedAt: string;
@@ -113,6 +129,39 @@ export interface WorkspaceBackupBundle {
   contracts?: Array<Record<string, unknown>>;
   scheduledJobs?: Array<Record<string, unknown>>;
   revenueModel?: Record<string, unknown>;
+  nativeHub?: NativeHubBackupBundle;
+}
+
+type BusinessRecordType =
+  | 'engagement'
+  | 'finding'
+  | 'invoice'
+  | 'subscription'
+  | 'contract'
+  | 'scheduled_job'
+  | 'revenue_model'
+  | 'bh_organization'
+  | 'bh_contact'
+  | 'bh_pipeline'
+  | 'bh_deal'
+  | 'bh_product'
+  | 'bh_invoice'
+  | 'bh_recurring'
+  | 'bh_contract'
+  | 'bh_engagement'
+  | 'bh_finding'
+  | 'bh_comm'
+  | 'bh_job'
+  | 'bh_integration';
+
+interface NormalizedBusinessRecord {
+  docId: string;
+  recordType: BusinessRecordType;
+  title: string;
+  status: string;
+  payload: Record<string, unknown>;
+  originalCreatedAt: string;
+  originalUpdatedAt: string;
 }
 
 const VALID_PLANS = new Set([
@@ -129,10 +178,30 @@ const VALID_ROLES = new Set(['user', 'assistant', 'system']);
 
 const LOCAL_MIRROR_PREFIX = 'artex_workspace_mirror_v1:';
 
+function emptyNativeHub(): NativeHubBackupBundle {
+  return {
+    organizations: [],
+    contacts: [],
+    pipelines: [],
+    deals: [],
+    products: [],
+    invoices: [],
+    recurringPlans: [],
+    contracts: [],
+    engagements: [],
+    findings: [],
+    communications: [],
+    schedulerJobs: [],
+    integrationSettings: [],
+  };
+}
+
 function safeId(raw: string): string {
-  return String(raw || 'item')
-    .replace(/[^a-zA-Z0-9_\-]/g, '_')
-    .slice(0, 128) || 'item';
+  return (
+    String(raw || 'item')
+      .replace(/[^a-zA-Z0-9_\-]/g, '_')
+      .slice(0, 128) || 'item'
+  );
 }
 
 function clampStr(raw: unknown, maxLen: number, fallback = ''): string {
@@ -155,8 +224,179 @@ function clampMetadataMap(raw: unknown): Record<string, string | number | boolea
   return out;
 }
 
+function sanitizeFirestoreValue(val: unknown, depth = 0): unknown {
+  if (val === null) return null;
+  if (val === undefined) return null;
+  if (typeof val === 'string') return val.slice(0, 60_000);
+  if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+  if (typeof val === 'boolean') return val;
+  if (depth >= 5) return clampStr(JSON.stringify(val), 4000);
+  if (Array.isArray(val)) {
+    return val
+      .slice(0, 60)
+      .map((item) => sanitizeFirestoreValue(item, depth + 1))
+      .filter((item) => item !== undefined);
+  }
+  if (typeof val === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>).slice(0, 42)) {
+      if (!k || v === undefined) continue;
+      out[k.slice(0, 80)] = sanitizeFirestoreValue(v, depth + 1);
+    }
+    return out;
+  }
+  return String(val);
+}
+
+function sanitizePayloadMap(raw: Record<string, unknown>): Record<string, unknown> {
+  const clean = sanitizeFirestoreValue(raw, 0);
+  if (clean && typeof clean === 'object' && !Array.isArray(clean)) {
+    return clean as Record<string, unknown>;
+  }
+  return {};
+}
+
 function stableHash(value: unknown): string {
   return JSON.stringify(value);
+}
+
+export function countBusinessRecordsInBundle(bundle: WorkspaceBackupBundle | null | undefined): number {
+  if (!bundle) return 0;
+  const nh = bundle.nativeHub;
+  const nativeCount = nh
+    ? (nh.organizations?.length || 0) +
+      (nh.contacts?.length || 0) +
+      (nh.pipelines?.length || 0) +
+      (nh.deals?.length || 0) +
+      (nh.products?.length || 0) +
+      (nh.invoices?.length || 0) +
+      (nh.recurringPlans?.length || 0) +
+      (nh.contracts?.length || 0) +
+      (nh.engagements?.length || 0) +
+      (nh.findings?.length || 0) +
+      (nh.communications?.length || 0) +
+      (nh.schedulerJobs?.length || 0) +
+      (nh.integrationSettings?.length || 0)
+    : 0;
+
+  return (
+    (bundle.engagements?.length || 0) +
+    (bundle.findings?.length || 0) +
+    (bundle.invoices?.length || 0) +
+    (bundle.subscriptions?.length || 0) +
+    (bundle.contracts?.length || 0) +
+    (bundle.scheduledJobs?.length || 0) +
+    (bundle.revenueModel ? 1 : 0) +
+    nativeCount
+  );
+}
+
+function flattenBusinessRecordsFromBundle(
+  bundle: WorkspaceBackupBundle,
+  fallbackIso: string
+): NormalizedBusinessRecord[] {
+  const records: NormalizedBusinessRecord[] = [];
+  const pushItem = (
+    prefix: string,
+    recordType: BusinessRecordType,
+    rawItem: Record<string, unknown>,
+    rawId: unknown,
+    rawTitle: unknown,
+    rawStatus: unknown,
+    rawCreatedAt: unknown,
+    rawUpdatedAt: unknown
+  ) => {
+    const idPart = safeId(String(rawId || records.length + 1));
+    const docId = safeId(`${prefix}_${idPart}`);
+    const createdAt = clampStr(rawCreatedAt, 64, fallbackIso) || fallbackIso;
+    const updatedAt = clampStr(rawUpdatedAt, 64, createdAt) || createdAt;
+    records.push({
+      docId,
+      recordType,
+      title: clampStr(rawTitle, 240, prefix),
+      status: clampStr(rawStatus, 64, 'active'),
+      payload: sanitizePayloadMap(rawItem),
+      originalCreatedAt: createdAt,
+      originalUpdatedAt: updatedAt,
+    });
+  };
+
+  for (const item of bundle.engagements || []) {
+    pushItem('eng', 'engagement', item, item.id, item.clientName || item.scope, item.status, item.createdAt, item.updatedAt);
+  }
+  for (const item of bundle.findings || []) {
+    pushItem('fnd', 'finding', item, item.id, item.title, item.status, item.createdAt, item.updatedAt);
+  }
+  for (const item of bundle.invoices || []) {
+    pushItem('inv', 'invoice', item, item.id, item.title || item.clientName, item.status, item.createdAt, item.updatedAt);
+  }
+  for (const item of bundle.subscriptions || []) {
+    pushItem('sub', 'subscription', item, item.id, item.planName || item.clientName, item.status, item.createdAt, item.updatedAt);
+  }
+  for (const item of bundle.contracts || []) {
+    pushItem('ctr', 'contract', item, item.id, item.title, item.status, item.createdAt, item.updatedAt);
+  }
+  for (const item of bundle.scheduledJobs || []) {
+    pushItem('job', 'scheduled_job', item, item.id, item.name, item.lastStatus || 'scheduled', item.createdAt, item.updatedAt);
+  }
+  if (bundle.revenueModel && typeof bundle.revenueModel === 'object') {
+    pushItem(
+      'rev',
+      'revenue_model',
+      bundle.revenueModel,
+      'model_default',
+      'Revenue Model',
+      'active',
+      fallbackIso,
+      fallbackIso
+    );
+  }
+
+  const nh = bundle.nativeHub;
+  if (nh) {
+    for (const item of nh.organizations || []) {
+      pushItem('bh_org', 'bh_organization', item, item.id, item.name, 'active', item.created_at, item.updated_at);
+    }
+    for (const item of nh.contacts || []) {
+      const fullName = [item.first_name, item.last_name].filter(Boolean).join(' ') || item.email || item.company;
+      pushItem('bh_cnt', 'bh_contact', item, item.id, fullName, item.status, item.created_at, item.updated_at);
+    }
+    for (const item of nh.pipelines || []) {
+      pushItem('bh_pip', 'bh_pipeline', item, item.id, item.name, item.is_default ? 'default' : 'active', item.created_at, item.created_at);
+    }
+    for (const item of nh.deals || []) {
+      pushItem('bh_deal', 'bh_deal', item, item.id, item.name, item.status, item.created_at, item.updated_at);
+    }
+    for (const item of nh.products || []) {
+      pushItem('bh_prod', 'bh_product', item, item.id, item.name, item.active === false ? 'inactive' : 'active', item.created_at, item.created_at);
+    }
+    for (const item of nh.invoices || []) {
+      pushItem('bh_inv', 'bh_invoice', item, item.id, item.invoice_number, item.status, item.created_at, item.updated_at);
+    }
+    for (const item of nh.recurringPlans || []) {
+      pushItem('bh_rec', 'bh_recurring', item, item.id, item.name, item.status, item.created_at, item.created_at);
+    }
+    for (const item of nh.contracts || []) {
+      pushItem('bh_ctr', 'bh_contract', item, item.id, item.title, item.status, item.created_at, item.completed_at || item.created_at);
+    }
+    for (const item of nh.engagements || []) {
+      pushItem('bh_eng', 'bh_engagement', item, item.id, item.title, item.status, item.created_at, item.completed_at || item.created_at);
+    }
+    for (const item of nh.findings || []) {
+      pushItem('bh_fnd', 'bh_finding', item, item.id, item.title, item.status, item.created_at, item.updated_at);
+    }
+    for (const item of nh.communications || []) {
+      pushItem('bh_comm', 'bh_comm', item, item.id, item.subject || item.channel, item.status, item.created_at, item.created_at);
+    }
+    for (const item of nh.schedulerJobs || []) {
+      pushItem('bh_job', 'bh_job', item, item.id, item.name, item.enabled ? 'enabled' : 'disabled', item.created_at, item.last_run_at || item.created_at);
+    }
+    for (const item of nh.integrationSettings || []) {
+      pushItem('bh_int', 'bh_integration', item, item.provider || item.id, item.provider, item.enabled ? 'enabled' : 'optional', item.updated_at, item.updated_at);
+    }
+  }
+
+  return records.slice(0, 380);
 }
 
 interface UidSyncState {
@@ -171,6 +411,7 @@ interface UidSyncState {
     tasks: Set<string>;
     conversations: Set<string>;
     documents: Set<string>;
+    businessRecords: Set<string>;
   };
 }
 
@@ -191,6 +432,7 @@ function getUidState(uid: string): UidSyncState {
         tasks: new Set(),
         conversations: new Set(),
         documents: new Set(),
+        businessRecords: new Set(),
       },
     };
     syncRegistry.set(uid, state);
@@ -259,6 +501,7 @@ export async function restoreServerWorkspace(
     subscriptions?: number;
     contracts?: number;
     scheduledJobs?: number;
+    nativeHubRecords?: number;
   };
 }> {
   return apiRequest('/workspace/backup/restore', token, {
@@ -334,13 +577,13 @@ async function pullCloudWorkspaceBundle(
     handleFirestoreError(error, OperationType.GET, rootPath);
   }
 
-  const listOwned = async (sub: string) => {
+  const listOwned = async (sub: string, maxRows = 100) => {
     const subPath = `users/${uid}/${sub}`;
     try {
       const q = query(
         collection(db, 'users', uid, sub),
         where('ownerUid', '==', uid),
-        limit(100)
+        limit(maxRows)
       );
       const snap = await getDocs(q);
       snap.docs.forEach((d) => {
@@ -352,14 +595,15 @@ async function pullCloudWorkspaceBundle(
     }
   };
 
-  const [agentDocs, memoryDocs, workflowDocs, taskDocs, convDocs, docDocs] =
+  const [agentDocs, memoryDocs, workflowDocs, taskDocs, convDocs, docDocs, bizDocs] =
     await Promise.all([
-      listOwned('agents'),
-      listOwned('memories'),
-      listOwned('workflows'),
-      listOwned('tasks'),
-      listOwned('conversations'),
-      listOwned('documents'),
+      listOwned('agents', 100),
+      listOwned('memories', 100),
+      listOwned('workflows', 100),
+      listOwned('tasks', 100),
+      listOwned('conversations', 100),
+      listOwned('documents', 100),
+      listOwned('businessRecords', 400),
     ]);
 
   const conversations: WorkspaceBackupConversation[] = [];
@@ -403,6 +647,87 @@ async function pullCloudWorkspaceBundle(
   for (const t of taskDocs) {
     const tid = safeId(String(t.id || ''));
     if (tid) state.remoteTaskStatus.set(tid, String(t.status || 'queued'));
+  }
+
+  const engagements: Array<Record<string, unknown>> = [];
+  const findings: Array<Record<string, unknown>> = [];
+  const invoices: Array<Record<string, unknown>> = [];
+  const subscriptions: Array<Record<string, unknown>> = [];
+  const contracts: Array<Record<string, unknown>> = [];
+  const scheduledJobs: Array<Record<string, unknown>> = [];
+  let revenueModel: Record<string, unknown> | undefined;
+  const nativeHub = emptyNativeHub();
+
+  for (const rec of bizDocs) {
+    const rType = String(rec.recordType || '') as BusinessRecordType;
+    const payload =
+      rec.payload && typeof rec.payload === 'object' && !Array.isArray(rec.payload)
+        ? (rec.payload as Record<string, unknown>)
+        : null;
+    if (!payload) continue;
+
+    switch (rType) {
+      case 'engagement':
+        engagements.push(payload);
+        break;
+      case 'finding':
+        findings.push(payload);
+        break;
+      case 'invoice':
+        invoices.push(payload);
+        break;
+      case 'subscription':
+        subscriptions.push(payload);
+        break;
+      case 'contract':
+        contracts.push(payload);
+        break;
+      case 'scheduled_job':
+        scheduledJobs.push(payload);
+        break;
+      case 'revenue_model':
+        revenueModel = payload;
+        break;
+      case 'bh_organization':
+        nativeHub.organizations.push(payload);
+        break;
+      case 'bh_contact':
+        nativeHub.contacts.push(payload);
+        break;
+      case 'bh_pipeline':
+        nativeHub.pipelines.push(payload);
+        break;
+      case 'bh_deal':
+        nativeHub.deals.push(payload);
+        break;
+      case 'bh_product':
+        nativeHub.products.push(payload);
+        break;
+      case 'bh_invoice':
+        nativeHub.invoices.push(payload);
+        break;
+      case 'bh_recurring':
+        nativeHub.recurringPlans.push(payload);
+        break;
+      case 'bh_contract':
+        nativeHub.contracts.push(payload);
+        break;
+      case 'bh_engagement':
+        nativeHub.engagements.push(payload);
+        break;
+      case 'bh_finding':
+        nativeHub.findings.push(payload);
+        break;
+      case 'bh_comm':
+        nativeHub.communications.push(payload);
+        break;
+      case 'bh_job':
+        nativeHub.schedulerJobs.push(payload);
+        break;
+      case 'bh_integration':
+        nativeHub.integrationSettings.push(payload);
+        break;
+    }
   }
 
   return {
@@ -467,6 +792,14 @@ async function pullCloudWorkspaceBundle(
       textContent: clampStr(d.textContent, 250000),
       createdAt: clampStr(d.originalCreatedAt, 64, new Date().toISOString()),
     })),
+    engagements,
+    findings,
+    invoices,
+    subscriptions,
+    contracts,
+    scheduledJobs,
+    ...(revenueModel ? { revenueModel } : {}),
+    nativeHub,
   };
 }
 
@@ -720,7 +1053,7 @@ async function pushWorkspaceToCloud(
   }
   state.knownIds.tasks = currentTaskIds;
 
-  // 5. Conversations + Messages (Commit parent conversation before child messages!)
+  // 5. Conversations + Messages
   const currentConvIds = new Set<string>();
   for (const conv of bundle.conversations.slice(0, 60)) {
     const convId = safeId(conv.id);
@@ -846,6 +1179,58 @@ async function pushWorkspaceToCloud(
     }
   }
   state.knownIds.documents = currentDocIds;
+
+  // 7. Business Ops, Revenue Model & Native Business Hub records
+  const businessItems = flattenBusinessRecordsFromBundle(bundle, syncTimestamp);
+  const currentBizIds = new Set<string>();
+  for (const item of businessItems) {
+    currentBizIds.add(item.docId);
+    const path = `users/${uid}/businessRecords/${item.docId}`;
+    const mutable = {
+      title: item.title,
+      status: item.status,
+      payload: item.payload,
+      originalUpdatedAt: item.originalUpdatedAt,
+    };
+    const hash = stableHash(mutable);
+    if (state.existingPaths.has(path) && state.hashes.get(path) === hash) continue;
+
+    try {
+      const ref = doc(db, 'users', uid, 'businessRecords', item.docId);
+      if (state.existingPaths.has(path)) {
+        await updateDoc(ref, { ...mutable, updatedAt: serverTimestamp() });
+      } else {
+        await setDoc(ref, {
+          ownerUid: uid,
+          id: item.docId,
+          recordType: item.recordType,
+          ...mutable,
+          originalCreatedAt: item.originalCreatedAt,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        state.existingPaths.add(path);
+      }
+      state.hashes.set(path, hash);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, path);
+    }
+  }
+  if (syncDeletions) {
+    for (const oldId of state.knownIds.businessRecords) {
+      if (!currentBizIds.has(oldId)) {
+        const delPath = `users/${uid}/businessRecords/${oldId}`;
+        try {
+          await deleteDoc(doc(db, 'users', uid, 'businessRecords', oldId));
+          state.existingPaths.delete(delPath);
+          state.hashes.delete(delPath);
+        } catch (error) {
+          handleFirestoreError(error, OperationType.DELETE, delPath);
+        }
+      }
+    }
+  }
+  state.knownIds.businessRecords = currentBizIds;
 }
 
 export async function recordCloudBackupSnapshot(label = 'manual-sync') {
@@ -868,6 +1253,7 @@ export async function recordCloudBackupSnapshot(label = 'manual-sync') {
         tasks: state.knownIds.tasks.size,
         conversations: state.knownIds.conversations.size,
         documents: state.knownIds.documents.size,
+        businessRecords: state.knownIds.businessRecords.size,
       },
       originalCreatedAt: nowIso,
       createdAt: serverTimestamp(),
@@ -892,6 +1278,7 @@ export async function hydrateAndSyncWorkspace(options: {
     tasks: number;
     conversations: number;
     documents: number;
+    businessRecords: number;
   };
   cloudActive: boolean;
 }> {
@@ -910,6 +1297,7 @@ export async function hydrateAndSyncWorkspace(options: {
         tasks: localBundle.tasks.length,
         conversations: localBundle.conversations.length,
         documents: localBundle.documents.length,
+        businessRecords: countBusinessRecordsInBundle(localBundle),
       },
       cloudActive: false,
     };
@@ -929,7 +1317,14 @@ export async function hydrateAndSyncWorkspace(options: {
         res.restored.tasks +
         res.restored.conversations +
         res.restored.messages +
-        res.restored.documents;
+        res.restored.documents +
+        (res.restored.engagements || 0) +
+        (res.restored.findings || 0) +
+        (res.restored.invoices || 0) +
+        (res.restored.subscriptions || 0) +
+        (res.restored.contracts || 0) +
+        (res.restored.scheduledJobs || 0) +
+        (res.restored.nativeHubRecords || 0);
     }
     const mergedBundle = restoredCount > 0 ? await exportServerWorkspace(options.token) : localBundle;
     saveLocalBackupMirror(options.userId, mergedBundle);
@@ -951,6 +1346,7 @@ export async function hydrateAndSyncWorkspace(options: {
         tasks: mergedBundle.tasks.length,
         conversations: mergedBundle.conversations.length,
         documents: mergedBundle.documents.length,
+        businessRecords: countBusinessRecordsInBundle(mergedBundle),
       },
       cloudActive: true,
     };
@@ -974,6 +1370,7 @@ export async function hydrateAndSyncWorkspace(options: {
       tasks: localBundle.tasks.length,
       conversations: localBundle.conversations.length,
       documents: localBundle.documents.length,
+      businessRecords: countBusinessRecordsInBundle(localBundle),
     },
     cloudActive: true,
   };

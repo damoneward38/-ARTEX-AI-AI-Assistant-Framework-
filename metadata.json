@@ -1,6 +1,6 @@
 {
-  "name": "ספקצ'ר – תצוגת תלת-ממד אינטראקטיבית",
-  "description": "פלטפורמת תצוגה עתידנית בעברית עם מנוע תלת-ממד אינטראקטיבי, בקרת חומרים ומבט מרחבי למוצרים ומיצגים.",
+  "name": "ARTEX AI — Multi-Tenant AI Workspace",
+  "description": "Enterprise multi-tenant AI workspace with chat, autonomous agents, task execution, sequential agent council, FTS5 knowledge memory, workflows, Business Hub, telephony agent, and an interactive 3D core.",
   "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

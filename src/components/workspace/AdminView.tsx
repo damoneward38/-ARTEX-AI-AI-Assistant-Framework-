@@ -22,8 +22,19 @@ import {
   restoreServerWorkspace,
   type WorkspaceBackupBundle,
 } from '../../lib/cloudSync';
+import {
+  ARTEXLocalOllama,
+  downloadOllamaBridgeScript,
+} from '../../lib/localOllama';
+import {
+  getProviderLabel,
+  loadProviderReadiness,
+  type ProviderStatus,
+} from '../../lib/providerReadiness';
 import { notifyWorkspaceUpdated, subscribeWorkspaceUpdated } from '../../lib/workspaceBridge';
+import type { OrgEntitlementSummary } from '../../shared/entitlements';
 import { useFirebaseAuth } from '../FirebaseProvider';
+import { PriceWallGate } from './PriceWallGate';
 
 interface OverviewResponse {
   organization: { id: string; name: string; plan: string; created_at: string };
@@ -32,12 +43,6 @@ interface OverviewResponse {
   tasks: Array<{ status: string; count: number }>;
   workflows: number;
   memories: number;
-}
-
-interface ProviderStatus {
-  provider: string;
-  configured: boolean;
-  defaultModel: string;
 }
 
 interface UsageRow {
@@ -67,6 +72,9 @@ interface AdminViewProps {
   token: string;
   userId: string;
   t: TranslationBundle['admin'];
+  entitlements?: OrgEntitlementSummary | null;
+  onUnlocked?: (next?: OrgEntitlementSummary) => void;
+  onOpenPriceWall?: () => void;
   onConnectGoogle?: () => void;
 }
 
@@ -94,6 +102,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
   token,
   userId,
   t,
+  entitlements,
+  onUnlocked,
+  onOpenPriceWall,
   onConnectGoogle,
 }) => {
   const { firebaseUser, syncStatus, setSyncStatus } = useFirebaseAuth();
@@ -114,29 +125,292 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
   const [checkoutUrl, setCheckoutUrl] = useState<string | null>(null);
+  const [pullingOllama, setPullingOllama] = useState(false);
+  const [refreshingProviders, setRefreshingProviders] = useState(false);
+  const [ollamaSetupOpen, setOllamaSetupOpen] = useState(false);
+  const [ollamaServerUrl, setOllamaServerUrl] = useState('');
+  const [ollamaServerModel, setOllamaServerModel] = useState(() => ARTEXLocalOllama.getPreferredModel());
+  const [ollamaBridgeToken, setOllamaBridgeToken] = useState(() => ARTEXLocalOllama.getToken());
+  const [serverHasBridgeToken, setServerHasBridgeToken] = useState(false);
+  const [serverBridgeTokenPreview, setServerBridgeTokenPreview] = useState('');
+  const [ollamaDiagnostics, setOllamaDiagnostics] = useState<{
+    source: string;
+    baseUrl: string;
+    steps: {
+      tokenSaved: boolean;
+      bridgeReachable: boolean;
+      authenticationSuccessful: boolean;
+      ollamaReachable: boolean;
+      qwenInstalled: boolean;
+    };
+    configured: boolean;
+    connected: boolean;
+    ready: boolean;
+    installedModels: string[];
+    stageFailed: string | null;
+    failureReason: string | null;
+  } | null>(null);
+  const [testingOllamaBridge, setTestingOllamaBridge] = useState(false);
+  const [savingOllamaSetup, setSavingOllamaSetup] = useState(false);
+  const [ollamaSetupNotice, setOllamaSetupNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadAll = async () => {
     setError(null);
     try {
-      const [ov, mod, usg, keys, aud, bv] = await Promise.all([
+      const [ov, readyList, usg, keys, aud, bv, ollamaCfg] = await Promise.all([
         apiRequest<OverviewResponse>('/admin/overview', token),
-        apiRequest<{ providers: ProviderStatus[] }>('/models', token),
+        loadProviderReadiness(token),
         apiRequest<UsageRow[]>('/analytics/usage', token),
-        apiRequest<ApiKeyRow[]>('/api-keys', token),
-        apiRequest<AuditRow[]>('/audit', token),
+        apiRequest<ApiKeyRow[]>('/api-keys', token).catch(() => [] as ApiKeyRow[]),
+        apiRequest<AuditRow[]>('/audit', token).catch(() => [] as AuditRow[]),
         apiRequest<{ brandVoice: string }>('/admin/brand-voice', token).catch(() => ({
           brandVoice: '',
         })),
+        apiRequest<{
+          customBaseUrl?: string;
+          baseUrl?: string;
+          model?: string;
+          hasBridgeToken?: boolean;
+          bridgeTokenPreview?: string;
+        }>('/providers/ollama/config', token).catch(() => null),
       ]);
       setOverview(ov);
-      setProviders(Array.isArray(mod?.providers) ? mod.providers : []);
+      setProviders(readyList);
       setUsage(Array.isArray(usg) ? usg : []);
       setApiKeys(Array.isArray(keys) ? keys : []);
       setAuditLogs(Array.isArray(aud) ? aud.slice(0, 50) : []);
       setBrandVoice(typeof bv?.brandVoice === 'string' ? bv.brandVoice : '');
+      if (ollamaCfg) {
+        const savedUrl =
+          typeof ollamaCfg.customBaseUrl === 'string'
+            ? ollamaCfg.customBaseUrl
+            : typeof ollamaCfg.baseUrl === 'string'
+              ? ollamaCfg.baseUrl
+              : '';
+        setOllamaServerUrl(savedUrl);
+        if (typeof ollamaCfg.model === 'string' && ollamaCfg.model.trim()) {
+          setOllamaServerModel(ollamaCfg.model.trim());
+        }
+        setServerHasBridgeToken(Boolean(ollamaCfg.hasBridgeToken));
+        setServerBridgeTokenPreview(ollamaCfg.bridgeTokenPreview || '');
+      }
+      const ollamaEntry = readyList.find((p) => p.provider === 'ollama');
+      if (ollamaEntry?.diagnostics) {
+        setOllamaDiagnostics({
+          source: ollamaEntry.source || 'server',
+          baseUrl: ollamaEntry.diagnostics.baseUrl || ollamaEntry.baseUrl || '',
+          steps: ollamaEntry.diagnostics.steps,
+          configured: ollamaEntry.diagnostics.configured,
+          connected: ollamaEntry.diagnostics.connected,
+          ready: ollamaEntry.diagnostics.ready,
+          installedModels: ollamaEntry.diagnostics.installedModels || ollamaEntry.models || [],
+          stageFailed: ollamaEntry.diagnostics.stageFailed,
+          failureReason: ollamaEntry.diagnostics.failureReason || ollamaEntry.error || null,
+        });
+      }
     } catch (err) {
       setError((err as Error).message);
+    }
+  };
+
+  const handleRefreshProviders = async () => {
+    setRefreshingProviders(true);
+    setError(null);
+    try {
+      const readyList = await loadProviderReadiness(token);
+      setProviders(readyList);
+      const ollamaEntry = readyList.find((p) => p.provider === 'ollama');
+      if (ollamaEntry?.diagnostics) {
+        setOllamaDiagnostics({
+          source: ollamaEntry.source || 'server',
+          baseUrl: ollamaEntry.diagnostics.baseUrl || ollamaEntry.baseUrl || '',
+          steps: ollamaEntry.diagnostics.steps,
+          configured: ollamaEntry.diagnostics.configured,
+          connected: ollamaEntry.diagnostics.connected,
+          ready: ollamaEntry.diagnostics.ready,
+          installedModels: ollamaEntry.diagnostics.installedModels || ollamaEntry.models || [],
+          stageFailed: ollamaEntry.diagnostics.stageFailed,
+          failureReason: ollamaEntry.diagnostics.failureReason || ollamaEntry.error || null,
+        });
+      }
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setRefreshingProviders(false);
+    }
+  };
+
+  const handleRunBridgeTest = async (overrideToken?: string, overrideUrl?: string) => {
+    setTestingOllamaBridge(true);
+    setError(null);
+    try {
+      const cleanToken = (overrideToken ?? ollamaBridgeToken).trim();
+      if (cleanToken) {
+        ARTEXLocalOllama.setToken(cleanToken);
+      }
+      const urlToTest = (overrideUrl ?? ollamaServerUrl).trim();
+      const [serverDiag, browserDiag] = await Promise.all([
+        apiRequest<{
+          baseUrl: string;
+          steps: {
+            tokenSaved: boolean;
+            bridgeReachable: boolean;
+            authenticationSuccessful: boolean;
+            ollamaReachable: boolean;
+            qwenInstalled: boolean;
+          };
+          configured: boolean;
+          connected: boolean;
+          ready: boolean;
+          installedModels: string[];
+          stageFailed: string | null;
+          failureReason: string | null;
+        }>('/providers/ollama/test-bridge', token, {
+          method: 'POST',
+          body: JSON.stringify({
+            ...(urlToTest ? { baseUrl: urlToTest } : {}),
+            model: ollamaServerModel.trim() || 'qwen2.5:0.5b',
+            ...(cleanToken ? { bridgeToken: cleanToken } : {}),
+          }),
+        }).catch(() => null),
+        ARTEXLocalOllama.probeBrowserBridgeDiagnostics().catch(() => null),
+      ]);
+
+      const chosen =
+        serverDiag?.ready || serverDiag?.connected
+          ? { ...serverDiag, source: urlToTest ? 'configured-server' : 'server' }
+          : browserDiag && (browserDiag.ready || browserDiag.steps.bridgeReachable)
+            ? { ...browserDiag, source: browserDiag.source }
+            : serverDiag
+              ? { ...serverDiag, source: urlToTest ? 'configured-server' : 'server' }
+              : browserDiag
+                ? { ...browserDiag, source: browserDiag.source }
+                : null;
+
+      if (chosen) {
+        setOllamaDiagnostics(chosen);
+        if (chosen.ready) {
+          setOllamaSetupNotice(`Bridge verified (${chosen.baseUrl}) — qwen2.5:0.5b ready.`);
+        } else {
+          setOllamaSetupNotice(chosen.failureReason || 'Bridge check finished with incomplete checks.');
+        }
+      }
+      await handleRefreshProviders();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setTestingOllamaBridge(false);
+    }
+  };
+
+  const handlePullOllamaModel = async (modelName: string, source?: string) => {
+    setPullingOllama(true);
+    setError(null);
+    setOllamaSetupNotice(null);
+    try {
+      if (source === 'browser-bridge') {
+        await ARTEXLocalOllama.pullModel(modelName);
+      } else {
+        await apiRequest<{ success: boolean }>('/providers/ollama/pull', token, {
+          method: 'POST',
+          body: JSON.stringify({ model: modelName }),
+        });
+      }
+      setOllamaSetupNotice(`Pulled ${modelName} successfully.`);
+      await handleRunBridgeTest();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setPullingOllama(false);
+    }
+  };
+
+  const handleSaveOllamaServerConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingOllamaSetup(true);
+    setError(null);
+    setOllamaSetupNotice(null);
+    try {
+      const targetModel = ollamaServerModel.trim() || 'qwen2.5:0.5b';
+      const trimmedToken = ollamaBridgeToken.trim();
+      if (trimmedToken) {
+        ARTEXLocalOllama.setToken(trimmedToken);
+      }
+      ARTEXLocalOllama.setPreferredModel(targetModel);
+
+      const saved = await apiRequest<{
+        customBaseUrl?: string;
+        model?: string;
+        hasBridgeToken?: boolean;
+        bridgeTokenPreview?: string;
+        diagnostics?: {
+          baseUrl: string;
+          steps: {
+            tokenSaved: boolean;
+            bridgeReachable: boolean;
+            authenticationSuccessful: boolean;
+            ollamaReachable: boolean;
+            qwenInstalled: boolean;
+          };
+          configured: boolean;
+          connected: boolean;
+          ready: boolean;
+          installedModels: string[];
+          stageFailed: string | null;
+          failureReason: string | null;
+        };
+      }>('/providers/ollama/config', token, {
+        method: 'PUT',
+        body: JSON.stringify({
+          baseUrl: ollamaServerUrl.trim(),
+          model: targetModel,
+          ...(trimmedToken ? { bridgeToken: trimmedToken } : {}),
+        }),
+      });
+
+      setServerHasBridgeToken(Boolean(saved?.hasBridgeToken));
+      setServerBridgeTokenPreview(saved?.bridgeTokenPreview || '');
+      await handleRunBridgeTest(trimmedToken, ollamaServerUrl.trim());
+      notifyWorkspaceUpdated('admin');
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingOllamaSetup(false);
+    }
+  };
+
+  const handleSaveBridgeToken = async () => {
+    setError(null);
+    setOllamaSetupNotice(null);
+    const trimmed = ollamaBridgeToken.trim();
+    if (!trimmed) {
+      setError('Paste the 64-character local bridge token from ~/.artex-ollama/access.token first.');
+      return;
+    }
+    setSavingOllamaSetup(true);
+    try {
+      ARTEXLocalOllama.setToken(trimmed);
+      ARTEXLocalOllama.setPreferredModel(ollamaServerModel.trim() || 'qwen2.5:0.5b');
+      const saved = await apiRequest<{
+        hasBridgeToken?: boolean;
+        bridgeTokenPreview?: string;
+      }>('/providers/ollama/config', token, {
+        method: 'PUT',
+        body: JSON.stringify({
+          baseUrl: ollamaServerUrl.trim(),
+          model: ollamaServerModel.trim() || 'qwen2.5:0.5b',
+          bridgeToken: trimmed,
+        }),
+      });
+      setServerHasBridgeToken(Boolean(saved?.hasBridgeToken));
+      setServerBridgeTokenPreview(saved?.bridgeTokenPreview || '');
+      await handleRunBridgeTest(trimmed, ollamaServerUrl.trim());
+      notifyWorkspaceUpdated('admin');
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingOllamaSetup(false);
     }
   };
 
@@ -244,7 +518,14 @@ export const AdminView: React.FC<AdminViewProps> = ({
         res.restored.tasks +
         res.restored.conversations +
         res.restored.messages +
-        res.restored.documents;
+        res.restored.documents +
+        (res.restored.engagements ?? 0) +
+        (res.restored.findings ?? 0) +
+        (res.restored.invoices ?? 0) +
+        (res.restored.subscriptions ?? 0) +
+        (res.restored.contracts ?? 0) +
+        (res.restored.scheduledJobs ?? 0) +
+        (res.restored.nativeHubRecords ?? 0);
       notifyWorkspaceUpdated('all');
       setBackupNotice(`${t.restoredNotice} (+${totalRestored})`);
       await loadAll();
@@ -288,13 +569,32 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
   const handleCheckout = async () => {
     setError(null);
+    setBackupNotice(null);
     try {
-      const res = await apiRequest<{ url: string }>('/billing/checkout', token, {
+      const currentPlan = overview?.organization.plan;
+      const payload =
+        currentPlan && currentPlan !== 'free' ? { plan: currentPlan } : {};
+      const res = await apiRequest<{
+        url?: string;
+        activatedNatively?: boolean;
+        plan?: string;
+        amount?: number;
+      }>('/billing/checkout', token, {
         method: 'POST',
-        body: JSON.stringify({}),
+        body: JSON.stringify(payload),
       });
       if (res.url && res.url.startsWith('https://')) {
         setCheckoutUrl(res.url);
+      } else if (res.activatedNatively) {
+        setCheckoutUrl(null);
+        setBackupNotice(
+          `Native workspace billing active on ${(res.plan || 'core-essential').toUpperCase()}${
+            typeof res.amount === 'number' && res.amount > 0 ? ` ($${res.amount}/mo)` : ''
+          }.`
+        );
+        notifyWorkspaceUpdated('plan');
+        notifyWorkspaceUpdated('business');
+        await loadAll();
       }
     } catch (err) {
       setError((err as Error).message);
@@ -587,6 +887,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
               <span>{t.tasksLabel}: {syncStatus.counts.tasks}</span>
               <span>{t.chatsLabel}: {syncStatus.counts.conversations}</span>
               <span>{t.docsLabel}: {syncStatus.counts.documents}</span>
+              <span>Business: {syncStatus.counts.businessRecords ?? 0}</span>
             </div>
           )}
         </div>
@@ -652,33 +953,249 @@ export const AdminView: React.FC<AdminViewProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Providers */}
         <section className="bg-[var(--surface)] border border-white/10 rounded-xl p-5 space-y-4">
-          <h2 className="font-display text-base font-semibold text-[var(--text)]">
-            {t.providersTitle}
-          </h2>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-display text-base font-semibold text-[var(--text)]">
+              {t.providersTitle}
+            </h2>
+            <button
+              type="button"
+              onClick={() => void handleRefreshProviders()}
+              disabled={refreshingProviders}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-white/15 bg-[var(--bg)] text-[11px] font-medium text-[var(--text)] hover:border-[var(--accent-1)] hover:text-[var(--accent-1)] disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              <RefreshCw
+                className={`w-3 h-3 ${refreshingProviders ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>Live Check</span>
+            </button>
+          </div>
           <div className="divide-y divide-white/10">
-            {providers.map((p) => (
-              <div
-                key={p.provider}
-                className="py-3 flex items-center justify-between gap-4 text-sm"
-              >
-                <div>
-                  <span className="font-medium capitalize text-[var(--text)]">
-                    {p.provider}
-                  </span>
-                  <span className="mx-2 text-[var(--text)]/30" aria-hidden="true">·</span>
-                  <span className="font-mono-tabular text-xs text-[var(--accent-3)]">
-                    {p.defaultModel}
-                  </span>
+            {providers.map((p) => {
+              const isOllama = p.provider === 'ollama';
+              const statusText = isOllama
+                ? getProviderLabel(p)
+                : p.configured
+                  ? t.configuredLabel
+                  : t.notConfiguredLabel;
+              const statusTone = isOllama
+                ? p.ready
+                  ? 'text-[#4ADE80]'
+                  : p.connected || p.bridgeNeedsToken
+                    ? 'text-[#FBBF24]'
+                    : 'text-[var(--text)]/60'
+                : p.configured
+                  ? 'text-[#4ADE80]'
+                  : 'text-[var(--text)]/50';
+              return (
+                <div key={p.provider} className="py-3 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
+                    <div>
+                      <span className="font-medium capitalize text-[var(--text)]">
+                        {p.provider}
+                      </span>
+                      <span className="mx-2 text-[var(--text)]/30" aria-hidden="true">·</span>
+                      <span className="font-mono-tabular text-xs text-[var(--accent-3)]">
+                        {p.model}
+                      </span>
+                      {isOllama && (
+                        <span className="ml-2 text-[11px] text-[var(--text)]/60">
+                          · Local · No API key
+                        </span>
+                      )}
+                      {isOllama && p.models && p.models.length > 0 && (
+                        <span className="ml-1.5 text-[11px] text-[var(--text)]/60">
+                          ({p.models.join(', ')})
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {isOllama && p.connected && !p.modelInstalled && (
+                        <button
+                          type="button"
+                          onClick={() => void handlePullOllamaModel(p.model || 'qwen2.5:0.5b', p.source)}
+                          disabled={pullingOllama}
+                          className="px-2.5 py-1 rounded border border-[#00B8D4]/50 bg-[#00B8D4]/10 text-[11px] font-medium text-[#00B8D4] hover:bg-[#00B8D4] hover:text-[#141417] disabled:opacity-50 cursor-pointer"
+                        >
+                          {pullingOllama ? 'Pulling...' : `Pull ${p.model}`}
+                        </button>
+                      )}
+                      {isOllama && (
+                        <button
+                          type="button"
+                          onClick={() => setOllamaSetupOpen((v) => !v)}
+                          className="px-2.5 py-1 rounded border border-white/15 bg-[var(--bg)] text-[11px] font-medium text-[var(--text)] hover:border-[var(--accent-1)] hover:text-[var(--accent-1)] cursor-pointer"
+                        >
+                          {ollamaSetupOpen ? 'Hide Setup' : p.ready ? 'Configure' : 'Connect Ollama'}
+                        </button>
+                      )}
+                      <span className={`text-xs font-medium ${statusTone}`}>
+                        {statusText}
+                      </span>
+                    </div>
+                  </div>
+
+                  {isOllama && (ollamaSetupOpen || p.bridgeNeedsToken) && (
+                    <div className="rounded-lg border border-white/10 bg-[var(--bg)] p-3.5 space-y-3 text-xs">
+                      <form onSubmit={handleSaveOllamaServerConfig} className="space-y-2.5">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div>
+                            <label className="block text-[11px] text-[#B39DDB] mb-1">
+                              Active Model (Quinn / Llama)
+                            </label>
+                            <select
+                              value={ollamaServerModel}
+                              onChange={(e) => setOllamaServerModel(e.target.value)}
+                              className="w-full px-2.5 py-1.5 rounded bg-[var(--surface)] border border-white/15 text-xs text-[var(--text)] focus:outline-none focus:border-[#00B8D4]"
+                            >
+                              <option value="qwen2.5:0.5b">qwen2.5:0.5b (Quinn · Fast Local)</option>
+                              <option value="llama3.2:3b">llama3.2:3b (Llama 3.2 · Balanced)</option>
+                              {p.models
+                                ?.filter((m) => m !== 'qwen2.5:0.5b' && m !== 'llama3.2:3b')
+                                .map((m) => (
+                                  <option key={m} value={m}>
+                                    {m}
+                                  </option>
+                                ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-[#B39DDB] mb-1">
+                              Bridge / Ollama URL (tunnel/LAN URL for Cloud Run, blank = 127.0.0.1:11434)
+                            </label>
+                            <input
+                              type="url"
+                              dir="ltr"
+                              value={ollamaServerUrl}
+                              onChange={(e) => setOllamaServerUrl(e.target.value)}
+                              placeholder="https://your-bridge-tunnel.example.com (blank = local 127.0.0.1)"
+                              className="w-full px-2.5 py-1.5 rounded bg-[var(--surface)] border border-white/15 text-xs font-mono-tabular text-[var(--text)] placeholder:text-[var(--text)]/35 focus:outline-none focus:border-[#00B8D4]"
+                            />
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="submit"
+                            disabled={savingOllamaSetup || testingOllamaBridge}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#00B8D4] text-[#141417] text-[11px] font-semibold hover:bg-[#4DD0E1] disabled:opacity-50 cursor-pointer"
+                          >
+                            <Save className="w-3 h-3" />
+                            <span>{savingOllamaSetup ? 'Saving...' : 'Save & Test Bridge'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={testingOllamaBridge}
+                            onClick={() => void handleRunBridgeTest()}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-white/15 bg-[var(--surface)] text-[11px] text-[var(--text)] hover:border-[#00B8D4] cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${testingOllamaBridge ? 'animate-spin' : ''}`} />
+                            <span>{testingOllamaBridge ? 'Testing...' : 'Test Bridge Auth'}</span>
+                          </button>
+                          {(p.connected || p.bridgeReachable) && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={pullingOllama}
+                                onClick={() => void handlePullOllamaModel('qwen2.5:0.5b', p.source)}
+                                className="px-2.5 py-1.5 rounded border border-white/15 bg-[var(--surface)] text-[11px] text-[var(--text)] hover:border-[#00B8D4] cursor-pointer disabled:opacity-50"
+                              >
+                                Pull qwen2.5:0.5b
+                              </button>
+                              <button
+                                type="button"
+                                disabled={pullingOllama}
+                                onClick={() => void handlePullOllamaModel('llama3.2:3b', p.source)}
+                                className="px-2.5 py-1.5 rounded border border-white/15 bg-[var(--surface)] text-[11px] text-[var(--text)] hover:border-[#00B8D4] cursor-pointer disabled:opacity-50"
+                              >
+                                Pull llama3.2:3b
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </form>
+
+                      <div className="border-t border-white/10 pt-2.5 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] text-[#B39DDB]">
+                            Bridge Token ({serverHasBridgeToken ? `Saved on server (${serverBridgeTokenPreview})` : 'Not saved on server yet'}) · Local PC Bridge (<code className="text-[var(--text)]">127.0.0.1:11435</code>)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={downloadOllamaBridgeScript}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-white/15 bg-[var(--surface)] text-[11px] text-[#00B8D4] hover:border-[#00B8D4] cursor-pointer"
+                          >
+                            <Download className="w-3 h-3" />
+                            <span>Download Bridge (.mjs)</span>
+                          </button>
+                        </div>
+                        <div className="flex gap-2">
+                          <input
+                            type="password"
+                            dir="ltr"
+                            value={ollamaBridgeToken}
+                            onChange={(e) => setOllamaBridgeToken(e.target.value)}
+                            placeholder={
+                              serverHasBridgeToken
+                                ? `Token stored securely (${serverBridgeTokenPreview}) — paste to update`
+                                : 'Paste bridge token from ~/.artex-ollama/access.token'
+                            }
+                            className="flex-1 px-2.5 py-1.5 rounded bg-[var(--surface)] border border-white/15 text-xs font-mono-tabular text-[var(--text)] placeholder:text-[var(--text)]/35 focus:outline-none focus:border-[#00B8D4]"
+                          />
+                          <button
+                            type="button"
+                            disabled={savingOllamaSetup || testingOllamaBridge}
+                            onClick={() => void handleSaveBridgeToken()}
+                            className="px-3 py-1.5 rounded border border-[#00B8D4]/50 bg-[#00B8D4]/15 text-[11px] font-medium text-[#00B8D4] hover:bg-[#00B8D4] hover:text-[#141417] cursor-pointer disabled:opacity-50"
+                          >
+                            Save & Verify Token
+                          </button>
+                        </div>
+                      </div>
+
+                      {ollamaDiagnostics && (
+                        <div className="border-t border-white/10 pt-2.5 space-y-2">
+                          <div className="text-[11px] font-medium text-[#B39DDB]">
+                            Connection Verification ({ollamaDiagnostics.baseUrl || '127.0.0.1'})
+                          </div>
+                          <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 text-[11px]">
+                            {[
+                              { key: 'tokenSaved', label: '1. Token Saved', ok: ollamaDiagnostics.steps.tokenSaved },
+                              { key: 'bridgeReachable', label: '2. Bridge Reachable', ok: ollamaDiagnostics.steps.bridgeReachable },
+                              { key: 'authenticationSuccessful', label: '3. Auth Passed', ok: ollamaDiagnostics.steps.authenticationSuccessful },
+                              { key: 'ollamaReachable', label: '4. Ollama Reachable', ok: ollamaDiagnostics.steps.ollamaReachable },
+                              { key: 'qwenInstalled', label: '5. qwen2.5:0.5b', ok: ollamaDiagnostics.steps.qwenInstalled },
+                            ].map((step) => (
+                              <div
+                                key={step.key}
+                                className={`px-2 py-1.5 rounded border ${
+                                  step.ok
+                                    ? 'border-[#4ADE80]/40 bg-[#4ADE80]/10 text-[#4ADE80]'
+                                    : 'border-white/10 bg-[var(--surface)] text-[var(--text)]/55'
+                                }`}
+                              >
+                                <div className="font-mono-tabular font-semibold">
+                                  {step.ok ? 'PASS' : 'FAIL'}
+                                </div>
+                                <div className="truncate">{step.label}</div>
+                              </div>
+                            ))}
+                          </div>
+                          {ollamaDiagnostics.failureReason && (
+                            <div className="rounded border border-[#FF80AB]/40 bg-[#8A003C]/15 px-2.5 py-2 text-[11px] text-[#FF80AB]">
+                              {ollamaDiagnostics.failureReason}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {ollamaSetupNotice && !ollamaDiagnostics?.failureReason && (
+                        <div className="text-[11px] text-[#4ADE80]">{ollamaSetupNotice}</div>
+                      )}
+                    </div>
+                  )}
                 </div>
-                <span
-                  className={`text-xs font-medium ${
-                    p.configured ? 'text-[#4ADE80]' : 'text-[var(--text)]/50'
-                  }`}
-                >
-                  {p.configured ? t.configuredLabel : t.notConfiguredLabel}
-                </span>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
 
@@ -752,6 +1269,17 @@ export const AdminView: React.FC<AdminViewProps> = ({
       </div>
 
       {/* API Keys & Audit Events */}
+      {entitlements && !entitlements.unlockedFeatures.includes('api-keys-audit') ? (
+        <PriceWallGate
+          token={token}
+          feature="api-keys-audit"
+          title="Unlock API Key Management & Full Audit Export"
+          subtitle="Issue tenant API keys and export security/billing audit trails. Unlock standalone ($39/mo) or upgrade to Integrations ($179/mo) / Enterprise ($229/mo)."
+          entitlements={entitlements}
+          onUnlocked={onUnlocked}
+          onOpenFullStore={onOpenPriceWall}
+        />
+      ) : (
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <section className="bg-[var(--surface)] border border-white/10 rounded-xl p-5 space-y-4">
           <h2 className="font-display text-base font-semibold text-[var(--text)]">
@@ -877,6 +1405,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
           )}
         </section>
       </div>
+      )}
     </div>
   );
 };

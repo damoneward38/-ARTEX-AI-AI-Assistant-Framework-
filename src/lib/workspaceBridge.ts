@@ -7,6 +7,7 @@ export type WorkspaceRefreshScope =
   | 'memories'
   | 'workflows'
   | 'conversations'
+  | 'business'
   | 'admin'
   | 'plan';
 

@@ -235,17 +235,34 @@ export const ChatView: React.FC<ChatViewProps> = ({
       let resolvedAnswer = '';
       let resolvedActions: WorkspaceAction[] = [];
 
+      let useBrowserLocalOllama = false;
       if (provider === 'ollama' && isLocalOllamaBridgeSelected()) {
+        const browserProbe = await ARTEXLocalOllama.probeBrowserOllamaUnified().catch(() => null);
+        if (browserProbe?.connected) {
+          useBrowserLocalOllama = true;
+        } else {
+          // Check if server has a reachable/configured Ollama endpoint before giving up on browser-local
+          const serverStatus = await apiRequest<{ connected?: boolean }>(
+            '/providers/ollama/status',
+            token
+          ).catch(() => ({ connected: false }));
+          if (!serverStatus?.connected) {
+            useBrowserLocalOllama = true;
+          }
+        }
+      }
+
+      if (provider === 'ollama' && useBrowserLocalOllama) {
         const localRes = await sendToARTEXLocalModel({
           prompt: currentPrompt,
           history: messages.slice(-14).map((m) => ({
             role: m.role,
             content: m.content,
           })),
-          model: model.trim() || ARTEXLocalOllama.defaultModel,
+          model: model.trim() || ARTEXLocalOllama.getPreferredModel(),
         });
         resolvedProvider = 'ollama';
-        resolvedModel = localRes.model || model.trim() || ARTEXLocalOllama.defaultModel;
+        resolvedModel = localRes.model || model.trim() || ARTEXLocalOllama.getPreferredModel();
         resolvedAnswer = localRes.response;
 
         try {
@@ -529,15 +546,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
                 placeholder={
-                  provider === 'ollama' && isLocalOllamaBridgeSelected()
-                    ? ARTEXLocalOllama.defaultModel
+                  provider === 'ollama'
+                    ? 'qwen2.5:0.5b or llama3.2:3b'
                     : t.modelPlaceholder
                 }
                 className="w-full px-3 py-2 min-h-[40px] rounded-lg bg-[#1A1A1D] border border-white/15 text-sm text-[#E0E0E0] placeholder:text-[#E0E0E0]/40 focus:outline-none focus:border-[#00B8D4]"
               />
-              {provider === 'ollama' && isLocalOllamaBridgeSelected() && (
+              {provider === 'ollama' && (
                 <p className="mt-1.5 text-[11px] font-mono-tabular text-[#00B8D4]">
-                  Local Bridge: 127.0.0.1:11435 · Offline Only (No cloud fallback)
+                  Local Ollama (qwen2.5:0.5b · llama3.2:3b) · Bridge, Direct, or Tunnel URL (Zero cloud fallback)
                 </p>
               )}
             </div>

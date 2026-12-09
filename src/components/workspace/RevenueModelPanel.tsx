@@ -16,6 +16,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { apiRequest } from '../../lib/api';
+import { notifyWorkspaceUpdated } from '../../lib/workspaceBridge';
 import {
   compute12MonthProjection,
   DEFAULT_REVENUE_MODEL,
@@ -149,6 +150,7 @@ export const RevenueModelPanel: React.FC<RevenueModelPanelProps> = ({
         body: JSON.stringify(nextModel),
       });
       setModel(res.model);
+      notifyWorkspaceUpdated('business');
       onNotice(successMessage || 'Revenue model & GTM assumptions saved to SQLite.');
     } catch (err) {
       onError((err as Error).message);

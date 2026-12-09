@@ -4,6 +4,7 @@ import { TranslationBundle } from '../../i18n/translations';
 import { apiRequest } from '../../lib/api';
 import {
   loadUserDraft,
+  notifyWorkspaceUpdated,
   saveUserDraft,
   subscribeWorkspaceAction,
   subscribeWorkspaceUpdated,
@@ -37,12 +38,18 @@ export const CouncilView: React.FC<CouncilViewProps> = ({ token, userId, t }) =>
     loadUserDraft<CouncilDraft>(userId, 'council_form', { prompt: '', selectedIds: [] }).prompt
   );
   const [running, setRunning] = useState(false);
-  const [output, setOutput] = useState<CouncilResponse | null>(null);
+  const [output, setOutput] = useState<CouncilResponse | null>(() =>
+    loadUserDraft<CouncilResponse | null>(userId, 'council_output', null)
+  );
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     saveUserDraft<CouncilDraft>(userId, 'council_form', { prompt, selectedIds });
   }, [userId, prompt, selectedIds]);
+
+  useEffect(() => {
+    saveUserDraft<CouncilResponse | null>(userId, 'council_output', output);
+  }, [userId, output]);
 
   const loadAgents = () => {
     apiRequest<AgentRecord[]>('/agents', token)
@@ -97,6 +104,7 @@ export const CouncilView: React.FC<CouncilViewProps> = ({ token, userId, t }) =>
         }),
       });
       setOutput(res);
+      notifyWorkspaceUpdated('all');
     } catch (err) {
       setError((err as Error).message);
     } finally {

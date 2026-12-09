@@ -20,6 +20,7 @@ import {
   Loader2,
   Mail,
   MessageSquare,
+  PhoneCall,
   Plus,
   RefreshCw,
   Search,
@@ -40,7 +41,12 @@ import {
   sendToARTEXLocalModel,
   setLocalOllamaBridgeEnabled,
 } from '../../lib/localOllama';
-import { notifyWorkspaceUpdated } from '../../lib/workspaceBridge';
+import {
+  loadUserDraft,
+  notifyWorkspaceUpdated,
+  saveUserDraft,
+  subscribeWorkspaceUpdated,
+} from '../../lib/workspaceBridge';
 import {
   BUSINESS_ENVIRONMENT_CAPABILITIES,
   GHL_CORE_CHECKLIST,
@@ -60,7 +66,13 @@ import {
   SimpleAgentOption,
   SimpleWorkflowOption,
 } from './BusinessOpsPanels';
+import {
+  NativeBusinessHubData,
+  NativeBusinessHubPanel,
+} from './NativeBusinessHubPanels';
+import { BusinessHubClient } from '../../lib/businessHubClient';
 import { RevenueModelPanel } from './RevenueModelPanel';
+import { TelephonyPanel } from './TelephonyPanel';
 
 interface BusinessHubViewProps {
   token: string;
@@ -159,11 +171,13 @@ interface FindingRecord {
 }
 
 type HubSection =
+  | 'native'
   | 'ghl'
   | 'revenue'
   | 'model'
   | 'contracts'
   | 'comms'
+  | 'telephony'
   | 'engagements'
   | 'ollama'
   | 'checklist';
@@ -179,12 +193,19 @@ const SEVERITY_STYLES: Record<FindingRecord['severity'], string> = {
 
 export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
   token,
+  userId,
   locale,
   onNavigateTab,
 }) => {
-  const [section, setSection] = useState<HubSection>('ghl');
+  const [section, setSection] = useState<HubSection>(() =>
+    loadUserDraft<HubSection>(userId, 'business_section', 'native')
+  );
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    saveUserDraft<HubSection>(userId, 'business_section', section);
+  }, [userId, section]);
 
   // GHL configuration & live CRM state
   const [ghlConfig, setGhlConfig] = useState<GhlConfigResponse | null>(null);
@@ -250,15 +271,26 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
   // Local Ollama Bridge state
   const [ollamaTokenInput, setOllamaTokenInput] = useState(() => ARTEXLocalOllama.getToken());
   const [bridgeEnabled, setBridgeEnabled] = useState(() => isLocalOllamaBridgeSelected());
+  const [serverHasBridgeToken, setServerHasBridgeToken] = useState(false);
+  const [serverBridgeTokenPreview, setServerBridgeTokenPreview] = useState('');
   const [ollamaHealth, setOllamaHealth] = useState<{
     reachable: boolean;
     modelReady: boolean;
+    configured: boolean;
     defaultModel: string;
     models: string[];
+    steps?: {
+      tokenSaved: boolean;
+      bridgeReachable: boolean;
+      authenticationSuccessful: boolean;
+      ollamaReachable: boolean;
+      qwenInstalled: boolean;
+    };
     error?: string;
   }>({
     reachable: false,
     modelReady: false,
+    configured: false,
     defaultModel: ARTEXLocalOllama.defaultModel,
     models: [],
   });
@@ -266,6 +298,28 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
   const [ollamaTestPrompt, setOllamaTestPrompt] = useState('Verify local Llama runtime status in two concise sentences.');
   const [ollamaTestReply, setOllamaTestReply] = useState('');
   const [runningOllamaPrompt, setRunningOllamaPrompt] = useState(false);
+
+  // Direct local Ollama service (/api/v1/providers/ollama + browser direct 11434 fallback)
+  const [directOllama, setDirectOllama] = useState<{
+    connected: boolean;
+    model: string;
+    modelInstalled: boolean;
+    ready: boolean;
+    version: string | null;
+    models: string[];
+    baseUrl?: string;
+    customBaseUrl?: string;
+    source?: 'server' | 'browser-direct';
+    error?: string;
+  } | null>(null);
+  const [directEndpointInput, setDirectEndpointInput] = useState('');
+  const [directModelSelect, setDirectModelSelect] = useState(() => ARTEXLocalOllama.getPreferredModel());
+  const [savingOllamaConfig, setSavingOllamaConfig] = useState(false);
+  const [checkingDirectOllama, setCheckingDirectOllama] = useState(false);
+  const [pullingDirectOllama, setPullingDirectOllama] = useState(false);
+  const [directChatPrompt, setDirectChatPrompt] = useState('Confirm local qwen2.5:0.5b inference is active in one sentence.');
+  const [directChatReply, setDirectChatReply] = useState('');
+  const [runningDirectChat, setRunningDirectChat] = useState(false);
 
   // Catalog search
   const [ecosystemSearch, setEcosystemSearch] = useState('');
@@ -280,6 +334,26 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
   const [opsJobRuns, setOpsJobRuns] = useState<ScheduledJobRunRecord[]>([]);
   const [opsAgents, setOpsAgents] = useState<SimpleAgentOption[]>([]);
   const [opsWorkflows, setOpsWorkflows] = useState<SimpleWorkflowOption[]>([]);
+
+  // Native Local-First Business Hub state
+  const hubClient = useMemo(() => new BusinessHubClient(token), [token]);
+  const [nativeHubData, setNativeHubData] = useState<NativeBusinessHubData>({
+    dashboard: null,
+    organizations: [],
+    contacts: [],
+    pipelines: [],
+    deals: [],
+    products: [],
+    invoices: [],
+    recurring: [],
+    contracts: [],
+    engagements: [],
+    findings: [],
+    communications: [],
+    jobs: [],
+    integrations: [],
+    checklist: null,
+  });
 
   const allPluginsList = useMemo(() => Object.values(PLUGINS), []);
   const filteredPickerPlugins = useMemo(() => {
@@ -377,11 +451,80 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
     }
   }, [token]);
 
+  const loadNativeHub = useCallback(async () => {
+    try {
+      const [
+        dashboard,
+        organizations,
+        contactsList,
+        pipelinesList,
+        dealsList,
+        productsList,
+        invoicesList,
+        recurringList,
+        contractsList,
+        engagementsList,
+        findingsList,
+        communicationsList,
+        jobsList,
+        integrationsList,
+        checklistRes,
+      ] = await Promise.all([
+        hubClient.dashboard(),
+        hubClient.organizations(),
+        hubClient.contacts(),
+        hubClient.pipelines(),
+        hubClient.deals(),
+        hubClient.products(),
+        hubClient.invoices(),
+        hubClient.recurringPlans(),
+        hubClient.contracts(),
+        hubClient.engagements(),
+        hubClient.findings(),
+        hubClient.communications(),
+        hubClient.schedulerJobs(),
+        hubClient.integrations(),
+        hubClient.checklist(),
+      ]);
+      setNativeHubData({
+        dashboard,
+        organizations,
+        contacts: contactsList,
+        pipelines: pipelinesList,
+        deals: dealsList,
+        products: productsList,
+        invoices: invoicesList,
+        recurring: recurringList,
+        contracts: contractsList,
+        engagements: engagementsList,
+        findings: findingsList,
+        communications: communicationsList,
+        jobs: jobsList,
+        integrations: integrationsList,
+        checklist: checklistRes,
+      });
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }, [hubClient]);
+
   useEffect(() => {
     void loadGhlConfig();
     void loadEngagements();
     void loadBusinessOps();
-  }, [loadGhlConfig, loadEngagements, loadBusinessOps]);
+    void loadNativeHub();
+  }, [loadGhlConfig, loadEngagements, loadBusinessOps, loadNativeHub]);
+
+  useEffect(() => {
+    return subscribeWorkspaceUpdated((scope) => {
+      if (scope === 'all' || scope === 'plan') {
+        void loadGhlConfig();
+        void loadEngagements();
+        void loadBusinessOps();
+        void loadNativeHub();
+      }
+    });
+  }, [loadGhlConfig, loadEngagements, loadBusinessOps, loadNativeHub]);
 
   useEffect(() => {
     if (selectedEngagementId) {
@@ -484,6 +627,7 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
         setRevealedWebhookSecret(updated.generatedWebhookSecret);
       }
       setNotice('GoHighLevel configuration saved securely on server.');
+      notifyWorkspaceUpdated('business');
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -503,6 +647,7 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
       );
       setGhlConfig(res.config);
       setNotice(`Connected to GoHighLevel Location: ${res.locationName}`);
+      notifyWorkspaceUpdated('business');
     } catch (err) {
       setError((err as Error).message);
       void loadGhlConfig();
@@ -602,6 +747,7 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
         body: JSON.stringify({ key, checked }),
       });
       setGhlConfig((prev) => (prev ? { ...prev, checklist: updatedMap } : prev));
+      notifyWorkspaceUpdated('business');
     } catch (err) {
       setError((err as Error).message);
     }
@@ -646,7 +792,7 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
       setEngScope('');
       setEngagements((prev) => [created, ...prev]);
       setSelectedEngagementId(created.id);
-      notifyWorkspaceUpdated('all');
+      notifyWorkspaceUpdated('business');
       setNotice(`Engagement created for ${created.clientName}.`);
     } catch (err) {
       setError((err as Error).message);
@@ -660,7 +806,7 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
         body: JSON.stringify({ status }),
       });
       setEngagements((prev) => prev.map((e) => (e.id === id ? { ...e, status } : e)));
-      notifyWorkspaceUpdated('all');
+      notifyWorkspaceUpdated('business');
     } catch (err) {
       setError((err as Error).message);
     }
@@ -672,7 +818,7 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
       const next = engagements.filter((e) => e.id !== id);
       setEngagements(next);
       setSelectedEngagementId(next[0]?.id || '');
-      notifyWorkspaceUpdated('all');
+      notifyWorkspaceUpdated('business');
     } catch (err) {
       setError((err as Error).message);
     }
@@ -700,7 +846,7 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
       setFindingEvidence('');
       setFindingRemediation('');
       await Promise.all([loadFindings(selectedEngagementId), loadEngagements()]);
-      notifyWorkspaceUpdated('all');
+      notifyWorkspaceUpdated('business');
     } catch (err) {
       setError((err as Error).message);
     }
@@ -714,7 +860,7 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
       });
       setFindings((prev) => prev.map((f) => (f.id === id ? { ...f, status } : f)));
       void loadEngagements();
-      notifyWorkspaceUpdated('all');
+      notifyWorkspaceUpdated('business');
     } catch (err) {
       setError((err as Error).message);
     }
@@ -725,7 +871,7 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
       await apiRequest(`/business/findings/${id}`, token, { method: 'DELETE' });
       setFindings((prev) => prev.filter((f) => f.id !== id));
       void loadEngagements();
-      notifyWorkspaceUpdated('all');
+      notifyWorkspaceUpdated('business');
     } catch (err) {
       setError((err as Error).message);
     }
@@ -754,37 +900,85 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
     }
   };
 
-  const checkOllamaBridge = async () => {
+  const checkOllamaBridge = async (overrideToken?: string) => {
     setTestingOllama(true);
     try {
-      const health = await ARTEXLocalOllama.checkHealth();
-      let models: string[] = [];
-      if (ARTEXLocalOllama.getToken()) {
-        try {
-          const st = await ARTEXLocalOllama.getStatus();
-          models = st.models || [];
-        } catch (err) {
-          setOllamaHealth({
-            reachable: true,
-            modelReady: health.modelReady,
-            defaultModel: health.model || ARTEXLocalOllama.defaultModel,
-            models: [],
-            error: (err as Error).message,
-          });
-          return;
-        }
+      const cleanToken = (overrideToken ?? ollamaTokenInput).trim();
+      if (cleanToken) {
+        ARTEXLocalOllama.setToken(cleanToken);
       }
-      setOllamaHealth({
-        reachable: true,
-        modelReady: health.modelReady,
-        defaultModel: health.model || ARTEXLocalOllama.defaultModel,
-        models,
-      });
+
+      const [browserDiag, serverDiag] = await Promise.all([
+        ARTEXLocalOllama.probeBrowserBridgeDiagnostics().catch(() => null),
+        apiRequest<{
+          baseUrl: string;
+          model: string;
+          steps: {
+            tokenSaved: boolean;
+            bridgeReachable: boolean;
+            authenticationSuccessful: boolean;
+            ollamaReachable: boolean;
+            qwenInstalled: boolean;
+          };
+          configured: boolean;
+          connected: boolean;
+          ready: boolean;
+          hasBridgeToken?: boolean;
+          bridgeTokenPreview?: string;
+          installedModels: string[];
+          failureReason: string | null;
+        }>('/providers/ollama/test-bridge', token, {
+          method: 'POST',
+          body: JSON.stringify({
+            ...(directEndpointInput.trim() ? { baseUrl: directEndpointInput.trim() } : {}),
+            model: directModelSelect || ARTEXLocalOllama.getPreferredModel(),
+            ...(cleanToken ? { bridgeToken: cleanToken } : {}),
+          }),
+        }).catch(() => null),
+      ]);
+
+      if (serverDiag?.hasBridgeToken !== undefined) {
+        setServerHasBridgeToken(Boolean(serverDiag.hasBridgeToken));
+        setServerBridgeTokenPreview(serverDiag.bridgeTokenPreview || '');
+      }
+
+      const primary =
+        serverDiag && (serverDiag.ready || serverDiag.steps.bridgeReachable)
+          ? {
+              reachable: serverDiag.steps.bridgeReachable,
+              modelReady: serverDiag.ready,
+              configured: serverDiag.configured,
+              defaultModel: serverDiag.model,
+              models: serverDiag.installedModels,
+              steps: serverDiag.steps,
+              error: serverDiag.failureReason || undefined,
+            }
+          : browserDiag
+            ? {
+                reachable: browserDiag.steps.bridgeReachable,
+                modelReady: browserDiag.ready,
+                configured: browserDiag.configured,
+                defaultModel: browserDiag.model,
+                models: browserDiag.installedModels,
+                steps: browserDiag.steps,
+                error: browserDiag.failureReason || undefined,
+              }
+            : {
+                reachable: false,
+                modelReady: false,
+                configured: false,
+                defaultModel: ARTEXLocalOllama.getPreferredModel(),
+                models: [],
+                error: serverDiag?.failureReason || 'Bridge check failed.',
+              };
+
+      setOllamaHealth(primary);
     } catch (err) {
       setOllamaHealth({
         reachable: false,
         modelReady: false,
-        defaultModel: ARTEXLocalOllama.defaultModel,
+        configured: false,
+        defaultModel: ARTEXLocalOllama.getPreferredModel(),
         models: [],
         error: (err as Error).message,
       });
@@ -793,9 +987,241 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
     }
   };
 
+  const checkDirectOllama = async () => {
+    setCheckingDirectOllama(true);
+    try {
+      const [diagRes, configRes] = await Promise.all([
+        fetch('/api/v1/providers/ollama/test-bridge', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({}),
+          credentials: 'include',
+        }),
+        fetch('/api/v1/providers/ollama/config', {
+          headers: { Authorization: `Bearer ${token}` },
+          credentials: 'include',
+        }).catch(() => null),
+      ]);
+
+      const diag = (await diagRes.json()) as {
+        connected: boolean;
+        configured: boolean;
+        model: string;
+        ready: boolean;
+        version: string | null;
+        installedModels: string[];
+        baseUrl?: string;
+        hasBridgeToken?: boolean;
+        bridgeTokenPreview?: string;
+        failureReason?: string | null;
+      };
+
+      let customBaseUrl = '';
+      if (configRes && configRes.ok) {
+        const cfg = (await configRes.json()) as {
+          baseUrl?: string;
+          customBaseUrl?: string;
+          model?: string;
+          hasBridgeToken?: boolean;
+          bridgeTokenPreview?: string;
+        };
+        customBaseUrl =
+          typeof cfg.customBaseUrl === 'string'
+            ? cfg.customBaseUrl
+            : typeof cfg.baseUrl === 'string'
+              ? cfg.baseUrl
+              : '';
+        if (customBaseUrl) {
+          setDirectEndpointInput((prev) => (prev ? prev : customBaseUrl));
+        }
+        if (typeof cfg.model === 'string' && cfg.model.trim()) {
+          setDirectModelSelect(cfg.model.trim());
+        }
+        setServerHasBridgeToken(Boolean(cfg.hasBridgeToken));
+        setServerBridgeTokenPreview(cfg.bridgeTokenPreview || '');
+      }
+
+      if (diag.connected && diag.ready) {
+        setDirectOllama({
+          connected: true,
+          model: diag.model,
+          modelInstalled: true,
+          ready: true,
+          version: diag.version,
+          models: diag.installedModels || [],
+          baseUrl: diag.baseUrl,
+          customBaseUrl,
+          source: 'server',
+        });
+        return;
+      }
+
+      // If server container cannot reach 127.0.0.1, check direct browser localhost Ollama too
+      const browserDirect = await ARTEXLocalOllama.probeDirectLocalOllama();
+      if (browserDirect.reachable) {
+        setDirectOllama({
+          connected: true,
+          model: browserDirect.activeModel,
+          modelInstalled: browserDirect.models.length > 0,
+          ready: browserDirect.models.length > 0,
+          version: browserDirect.version,
+          models: browserDirect.models,
+          baseUrl: browserDirect.baseUrl,
+          customBaseUrl,
+          source: 'browser-direct',
+        });
+        return;
+      }
+
+      setDirectOllama({
+        connected: Boolean(diag.connected),
+        model: diag.model || directModelSelect || 'qwen2.5:0.5b',
+        modelInstalled: Boolean(diag.ready),
+        ready: Boolean(diag.ready),
+        version: diag.version || null,
+        models: diag.installedModels || [],
+        baseUrl: diag.baseUrl,
+        customBaseUrl,
+        source: 'server',
+        error: diag.failureReason || undefined,
+      });
+    } catch (err) {
+      const browserDirect = await ARTEXLocalOllama.probeDirectLocalOllama().catch(() => null);
+      if (browserDirect?.reachable) {
+        setDirectOllama({
+          connected: true,
+          model: browserDirect.activeModel,
+          modelInstalled: browserDirect.models.length > 0,
+          ready: browserDirect.models.length > 0,
+          version: browserDirect.version,
+          models: browserDirect.models,
+          baseUrl: browserDirect.baseUrl,
+          source: 'browser-direct',
+        });
+      } else {
+        setDirectOllama({
+          connected: false,
+          model: directModelSelect || 'qwen2.5:0.5b',
+          modelInstalled: false,
+          ready: false,
+          version: null,
+          models: [],
+          error: (err as Error).message,
+        });
+      }
+    } finally {
+      setCheckingDirectOllama(false);
+    }
+  };
+
+  const handleSaveOllamaConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingOllamaConfig(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const chosenModel = directModelSelect.trim() || 'qwen2.5:0.5b';
+      const trimmedToken = ollamaTokenInput.trim();
+      if (trimmedToken) {
+        ARTEXLocalOllama.setToken(trimmedToken);
+      }
+      const saved = await apiRequest<{
+        customBaseUrl?: string;
+        model?: string;
+        hasBridgeToken?: boolean;
+        bridgeTokenPreview?: string;
+        diagnostics?: { connected?: boolean; ready?: boolean; model?: string; failureReason?: string | null };
+      }>('/providers/ollama/config', token, {
+        method: 'PUT',
+        body: JSON.stringify({
+          baseUrl: directEndpointInput.trim(),
+          model: chosenModel,
+          ...(trimmedToken ? { bridgeToken: trimmedToken } : {}),
+        }),
+      });
+      ARTEXLocalOllama.setPreferredModel(chosenModel);
+      setServerHasBridgeToken(Boolean(saved?.hasBridgeToken));
+      setServerBridgeTokenPreview(saved?.bridgeTokenPreview || '');
+      await Promise.all([checkDirectOllama(), checkOllamaBridge(trimmedToken)]);
+      notifyWorkspaceUpdated('admin');
+      if (saved?.diagnostics?.ready) {
+        setNotice(`Connected & verified Ollama (${saved.diagnostics.model || chosenModel}).`);
+      } else if (saved?.diagnostics?.failureReason) {
+        setNotice(`Saved preferences. Status: ${saved.diagnostics.failureReason}`);
+      } else {
+        setNotice(`Saved Ollama preferences (${chosenModel}).`);
+      }
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSavingOllamaConfig(false);
+    }
+  };
+
+  const handlePullDirectOllama = async (requestedModel?: string) => {
+    setPullingDirectOllama(true);
+    setError(null);
+    try {
+      const modelName = requestedModel || directModelSelect || directOllama?.model || 'qwen2.5:0.5b';
+      if (directOllama?.source === 'browser-direct' && ollamaHealth.reachable && ARTEXLocalOllama.getToken()) {
+        await ARTEXLocalOllama.pullModel(modelName);
+      } else {
+        await apiRequest<{ success: boolean }>('/providers/ollama/pull', token, {
+          method: 'POST',
+          body: JSON.stringify({ model: modelName }),
+        });
+      }
+      setNotice(`Pulled ${modelName} on local Ollama.`);
+      await checkDirectOllama();
+      notifyWorkspaceUpdated('admin');
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setPullingDirectOllama(false);
+    }
+  };
+
+  const handleRunDirectOllamaChat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!directChatPrompt.trim()) return;
+    setRunningDirectChat(true);
+    setError(null);
+    try {
+      const targetModel = directModelSelect || directOllama?.model || 'qwen2.5:0.5b';
+      if (directOllama?.source === 'browser-direct') {
+        const res = await ARTEXLocalOllama.sendDirectChat(
+          [{ role: 'user', content: directChatPrompt.trim() }],
+          targetModel
+        );
+        setDirectChatReply(`[${res.model} · Browser Direct] ${res.response}`);
+      } else {
+        const res = await apiRequest<{ model: string; response: string }>(
+          '/providers/ollama/chat',
+          token,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              model: targetModel,
+              messages: [{ role: 'user', content: directChatPrompt.trim() }],
+            }),
+          }
+        );
+        setDirectChatReply(`[${res.model}] ${res.response}`);
+      }
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setRunningDirectChat(false);
+    }
+  };
+
   useEffect(() => {
     if (section === 'ollama') {
       void checkOllamaBridge();
+      void checkDirectOllama();
     }
   }, [section]);
 
@@ -807,7 +1233,7 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
     try {
       const res = await sendToARTEXLocalModel({
         prompt: ollamaTestPrompt.trim(),
-        model: ollamaHealth.models[0] || ARTEXLocalOllama.defaultModel,
+        model: directModelSelect || ollamaHealth.models[0] || ARTEXLocalOllama.getPreferredModel(),
       });
       setOllamaTestReply(`[${res.model}] ${res.response}`);
     } catch (err) {
@@ -834,18 +1260,24 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-white/10 pb-5">
         <div>
           <h1 className="font-display text-2xl font-bold text-[#E0E0E0]">
-            {locale === 'he' ? 'מרכז עסקים, CRM וחיבור מקומי' : 'Business Hub, GoHighLevel CRM & Local Connector'}
+            {locale === 'he' ? 'מרכז עסקים מקומי, CRM וחיבורים אופציונליים' : 'Native Business Hub & Optional Integrations'}
           </h1>
           <p className="text-sm text-[#B39DDB] mt-1">
-            GoHighLevel API v2 · Client Engagements & Protected Findings Vault · Offline Local Ollama Bridge (127.0.0.1:11435)
+            Local-First CRM, Deals, Invoices, SHA-256 Contracts &amp; AES-256-GCM Findings Vault · Optional GoHighLevel / Stripe / Ollama
           </p>
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
           <div className="rounded-lg border border-white/10 bg-[var(--surface)] px-3 py-2">
-            <div className="text-[#B39DDB]">GHL API v2</div>
+            <div className="text-[#B39DDB]">Native Engine</div>
+            <div className="font-semibold mt-0.5 text-[#4ADE80]">
+              Active (Zero Keys Req.)
+            </div>
+          </div>
+          <div className="rounded-lg border border-white/10 bg-[var(--surface)] px-3 py-2">
+            <div className="text-[#B39DDB]">GHL (Optional)</div>
             <div className={`font-semibold mt-0.5 ${ghlConfig?.configured ? 'text-[#4ADE80]' : 'text-[#E0E0E0]/65'}`}>
-              {ghlConfig?.configured ? ghlConfig.locationName || 'Connected' : 'Not Configured'}
+              {ghlConfig?.configured ? ghlConfig.locationName || 'Connected' : 'Optional · Off'}
             </div>
           </div>
           <div className="rounded-lg border border-white/10 bg-[var(--surface)] px-3 py-2">
@@ -861,9 +1293,9 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
             </div>
           </div>
           <div className="rounded-lg border border-white/10 bg-[var(--surface)] px-3 py-2">
-            <div className="text-[#B39DDB]">GHL Checklist</div>
-            <div className="font-mono-tabular font-semibold text-[#E0E0E0] mt-0.5">
-              {checklistDoneCount} / {GHL_CORE_CHECKLIST.length}
+            <div className="text-[#B39DDB]">36-Capability Check</div>
+            <div className="font-mono-tabular font-semibold text-[#4ADE80] mt-0.5">
+              {nativeHubData.checklist?.implemented ?? 36} / {nativeHubData.checklist?.total ?? 36}
             </div>
           </div>
         </div>
@@ -907,14 +1339,16 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
       <div className="flex flex-wrap items-center gap-2 border-b border-white/10 pb-3">
         {(
           [
-            { id: 'ghl', label: 'GoHighLevel CRM', icon: Building2 },
+            { id: 'native', label: 'Native Business Hub', icon: ShieldCheck },
+            { id: 'ghl', label: 'GoHighLevel (Optional)', icon: Building2 },
             { id: 'revenue', label: 'Revenue & Retainers', icon: CreditCard },
             { id: 'model', label: 'Revenue Model & GTM', icon: TrendingUp },
             { id: 'contracts', label: 'Contracts & E-Sign', icon: FileSignature },
             { id: 'comms', label: 'Comms & Scheduler', icon: Clock },
-            { id: 'engagements', label: 'Engagements & Vault', icon: ShieldCheck },
-            { id: 'ollama', label: 'Local Ollama', icon: Cpu },
-            { id: 'checklist', label: '36-Endpoint & 5 Pillars', icon: Layers },
+            { id: 'telephony', label: 'AI Voice & Telephony', icon: PhoneCall },
+            { id: 'engagements', label: 'Engagements & Vault', icon: Briefcase },
+            { id: 'ollama', label: 'Local Ollama (Optional)', icon: Cpu },
+            { id: 'checklist', label: '36-Capability Matrix', icon: Layers },
           ] as const
         ).map((tab) => {
           const Icon = tab.icon;
@@ -966,7 +1400,21 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
         </div>
       )}
 
-      {/* SECTION 1: GOHIGHLEVEL CRM & REVENUE */}
+      {/* SECTION 0: NATIVE LOCAL-FIRST BUSINESS HUB */}
+      {section === 'native' && (
+        <NativeBusinessHubPanel
+          client={hubClient}
+          data={nativeHubData}
+          onRefresh={async () => {
+            await Promise.all([loadNativeHub(), loadBusinessOps()]);
+            notifyWorkspaceUpdated('business');
+          }}
+          onError={(msg) => setError(msg)}
+          onNotice={(msg) => setNotice(msg)}
+        />
+      )}
+
+      {/* SECTION 1: GOHIGHLEVEL CRM & REVENUE (OPTIONAL) */}
       {section === 'ghl' && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -1909,7 +2357,10 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
           invoices={opsInvoices}
           subscriptions={opsSubscriptions}
           engagements={engagements}
-          onRefresh={loadBusinessOps}
+          onRefresh={async () => {
+            await loadBusinessOps();
+            notifyWorkspaceUpdated('business');
+          }}
           onError={(msg) => setError(msg)}
           onNotice={(msg) => setNotice(msg)}
         />
@@ -1922,7 +2373,10 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
           readiness={readiness}
           contracts={opsContracts}
           engagements={engagements}
-          onRefresh={loadBusinessOps}
+          onRefresh={async () => {
+            await loadBusinessOps();
+            notifyWorkspaceUpdated('business');
+          }}
           onError={(msg) => setError(msg)}
           onNotice={(msg) => setNotice(msg)}
         />
@@ -1938,9 +2392,22 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
           runs={opsJobRuns}
           agents={opsAgents}
           workflows={opsWorkflows}
-          onRefresh={loadBusinessOps}
+          onRefresh={async () => {
+            await loadBusinessOps();
+            notifyWorkspaceUpdated('business');
+          }}
           onError={(msg) => setError(msg)}
           onNotice={(msg) => setNotice(msg)}
+        />
+      )}
+
+      {/* SECTION 2C-2: ARTEX AI TELEPHONY AGENT (TWILIO + MODULAR VOICE) */}
+      {section === 'telephony' && (
+        <TelephonyPanel
+          token={token}
+          onNotice={(msg) => setNotice(msg)}
+          onError={(msg) => setError(msg)}
+          onOpenCommsSettings={() => setSection('comms')}
         />
       )}
 
@@ -1952,8 +2419,14 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
           invoices={opsInvoices}
           subscriptions={opsSubscriptions}
           ghlConfigured={Boolean(ghlConfig?.configured)}
-          onRefreshOps={loadBusinessOps}
-          onRefreshEngagements={loadEngagements}
+          onRefreshOps={async () => {
+            await loadBusinessOps();
+            notifyWorkspaceUpdated('business');
+          }}
+          onRefreshEngagements={async () => {
+            await loadEngagements();
+            notifyWorkspaceUpdated('business');
+          }}
           onNavigateSection={(sec) => setSection(sec)}
           onError={(msg) => setError(msg)}
           onNotice={(msg) => setNotice(msg)}
@@ -1973,19 +2446,19 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
               </div>
               <button
                 type="button"
-                onClick={checkOllamaBridge}
+                onClick={() => void checkOllamaBridge()}
                 disabled={testingOllama}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#00B8D4]/40 bg-[#00B8D4]/10 text-xs font-medium text-[#00B8D4] hover:bg-[#00B8D4] hover:text-[#141417] cursor-pointer"
               >
                 {testingOllama ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                <span>Check Bridge</span>
+                <span>Test Bridge Auth</span>
               </button>
             </div>
 
             <div className="rounded-lg border border-white/10 bg-[var(--bg)] p-3.5 space-y-2 text-xs">
               <div className="font-semibold text-[#E0E0E0]">1. Download & Run Local Bridge (Node.js 20+)</div>
               <p className="text-[11px] text-[#B39DDB]">
-                Downloads <code className="text-[#00B8D4]">llama3.2:3b</code> automatically if missing, keeps it loaded (<code className="text-[#00B8D4]">keep_alive: -1</code>), generates a 32-byte private token in <code className="text-[#E0E0E0]">~/.artex-ollama/access.token</code>, and never falls back to a cloud model.
+                Uses already-installed local models (<code className="text-[#00B8D4]">qwen2.5:0.5b</code>, <code className="text-[#00B8D4]">llama3.2:3b</code>, etc.) immediately or downloads <code className="text-[#00B8D4]">qwen2.5:0.5b</code> if none are installed, keeps it loaded (<code className="text-[#00B8D4]">keep_alive: -1</code>), generates a private token in <code className="text-[#E0E0E0]">~/.artex-ollama/access.token</code>, and never falls back to a cloud model.
               </p>
               <div className="flex flex-wrap items-center gap-2 pt-1">
                 <button
@@ -2008,26 +2481,60 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
             </div>
 
             <div className="rounded-lg border border-white/10 bg-[var(--bg)] p-3.5 space-y-2.5 text-xs">
-              <div className="font-semibold text-[#E0E0E0]">2. Enter Private Local Access Token</div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-[#E0E0E0]">2. Enter Private Local Access Token</span>
+                <span className="text-[11px] font-mono-tabular text-[#B39DDB]">
+                  {serverHasBridgeToken ? `Server saved (${serverBridgeTokenPreview})` : 'Not saved on server'}
+                </span>
+              </div>
               <div className="flex gap-2">
                 <input
                   type="password"
                   dir="ltr"
                   value={ollamaTokenInput}
                   onChange={(e) => setOllamaTokenInput(e.target.value)}
-                  placeholder="Paste 64-char hex token from ~/.artex-ollama/access.token"
+                  placeholder={
+                    serverHasBridgeToken
+                      ? `Token stored securely (${serverBridgeTokenPreview}) — paste to update`
+                      : 'Paste 64-char hex token from ~/.artex-ollama/access.token'
+                  }
                   className="flex-1 px-3 py-2 rounded-lg bg-[var(--surface)] border border-white/15 text-xs font-mono-tabular text-[#E0E0E0] focus:outline-none focus:border-[#00B8D4]"
                 />
                 <button
                   type="button"
-                  onClick={() => {
-                    ARTEXLocalOllama.setToken(ollamaTokenInput);
-                    setNotice('Local Ollama access token saved in browser storage.');
-                    void checkOllamaBridge();
+                  disabled={testingOllama}
+                  onClick={async () => {
+                    const clean = ollamaTokenInput.trim();
+                    if (!clean) {
+                      setError('Paste your bridge access token first.');
+                      return;
+                    }
+                    setError(null);
+                    ARTEXLocalOllama.setToken(clean);
+                    try {
+                      const saved = await apiRequest<{
+                        hasBridgeToken?: boolean;
+                        bridgeTokenPreview?: string;
+                      }>('/providers/ollama/config', token, {
+                        method: 'PUT',
+                        body: JSON.stringify({
+                          baseUrl: directEndpointInput.trim(),
+                          model: directModelSelect.trim() || ARTEXLocalOllama.getPreferredModel(),
+                          bridgeToken: clean,
+                        }),
+                      });
+                      setServerHasBridgeToken(Boolean(saved?.hasBridgeToken));
+                      setServerBridgeTokenPreview(saved?.bridgeTokenPreview || '');
+                      setNotice('Saved bridge token securely and verified connection.');
+                      notifyWorkspaceUpdated('admin');
+                    } catch (err) {
+                      setError((err as Error).message);
+                    }
+                    await checkOllamaBridge(clean);
                   }}
-                  className="px-3.5 py-2 rounded-lg border border-[#00B8D4] bg-[#00B8D4]/15 text-xs font-medium text-[#00B8D4] hover:bg-[#00B8D4] hover:text-[#141417] cursor-pointer"
+                  className="px-3.5 py-2 rounded-lg border border-[#00B8D4] bg-[#00B8D4]/15 text-xs font-medium text-[#00B8D4] hover:bg-[#00B8D4] hover:text-[#141417] cursor-pointer disabled:opacity-50"
                 >
-                  Save Token
+                  Save &amp; Verify Token
                 </button>
               </div>
               <label className="flex items-center gap-2 text-xs text-[#E0E0E0]/85 cursor-pointer pt-1">
@@ -2041,7 +2548,7 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
                   className="accent-[#00B8D4]"
                 />
                 <span>
-                  Route &quot;Ollama&quot; provider in AI Chat &amp; Live Work through Local Bridge (127.0.0.1:11435)
+                  Prefer Browser-Local Bridge / Localhost (11435 / 11434) when reachable
                 </span>
               </label>
             </div>
@@ -2049,19 +2556,51 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
 
           <div className="lg:col-span-6 bg-[var(--surface)] border border-white/10 rounded-xl p-5 space-y-4">
             <div className="flex items-center justify-between border-b border-white/10 pb-3">
-              <h2 className="text-sm font-semibold text-[#E0E0E0]">Local Runtime Diagnostics</h2>
+              <h2 className="text-sm font-semibold text-[#E0E0E0]">Local Runtime Diagnostics (5-Stage Verification)</h2>
               <span
                 className={`text-xs font-mono-tabular font-semibold ${
-                  ollamaHealth.reachable ? 'text-[#4ADE80]' : 'text-[#FF80AB]'
+                  ollamaHealth.configured
+                    ? 'text-[#4ADE80]'
+                    : ollamaHealth.reachable
+                      ? 'text-[#FDE047]'
+                      : 'text-[#FF80AB]'
                 }`}
               >
-                {ollamaHealth.reachable ? 'Bridge Online (127.0.0.1:11435)' : 'Bridge Not Reachable'}
+                {ollamaHealth.configured
+                  ? 'Configured · Bridge & Model Ready'
+                  : ollamaHealth.reachable
+                    ? 'Bridge Reachable · Check Steps'
+                    : 'Bridge Not Reachable'}
               </span>
             </div>
 
+            {ollamaHealth.steps && (
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 text-[11px]">
+                {[
+                  { k: 'tokenSaved', label: 'Token Saved', ok: ollamaHealth.steps.tokenSaved },
+                  { k: 'bridgeReachable', label: 'Bridge Online', ok: ollamaHealth.steps.bridgeReachable },
+                  { k: 'authenticationSuccessful', label: 'Auth Passed', ok: ollamaHealth.steps.authenticationSuccessful },
+                  { k: 'ollamaReachable', label: 'Ollama Online', ok: ollamaHealth.steps.ollamaReachable },
+                  { k: 'qwenInstalled', label: 'qwen2.5:0.5b', ok: ollamaHealth.steps.qwenInstalled },
+                ].map((s) => (
+                  <div
+                    key={s.k}
+                    className={`rounded-lg border px-2 py-1.5 ${
+                      s.ok
+                        ? 'border-[#4ADE80]/40 bg-[#4ADE80]/10 text-[#4ADE80]'
+                        : 'border-white/10 bg-[var(--bg)] text-[#E0E0E0]/60'
+                    }`}
+                  >
+                    <div className="font-mono-tabular font-semibold">{s.ok ? 'PASS' : 'FAIL'}</div>
+                    <div className="truncate">{s.label}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-3 text-xs">
               <div className="rounded-lg border border-white/10 bg-[var(--bg)] p-3">
-                <div className="text-[#B39DDB]">Default Model</div>
+                <div className="text-[#B39DDB]">Active Model</div>
                 <div className="font-mono-tabular font-semibold text-[#E0E0E0] mt-0.5">
                   {ollamaHealth.defaultModel}
                 </div>
@@ -2094,11 +2633,144 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[var(--accent-2)] text-white text-xs font-medium hover:bg-[#00B8D4] hover:text-[#141417] disabled:opacity-50 cursor-pointer"
               >
                 {runningOllamaPrompt ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-                <span>Send to Local Llama</span>
+                <span>Run Local Bridge Chat</span>
               </button>
               {ollamaTestReply && (
                 <div className="rounded-lg border border-[#00B8D4]/30 bg-[var(--bg)] p-3 text-xs text-[#E0E0E0] whitespace-pre-wrap">
                   {ollamaTestReply}
+                </div>
+              )}
+            </form>
+          </div>
+
+          {/* Direct Local & Remote Ollama Provider (/api/v1/providers/ollama) */}
+          <div className="lg:col-span-12 bg-[var(--surface)] border border-white/10 rounded-xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
+              <div>
+                <h2 className="text-sm font-semibold text-[#E0E0E0]">
+                  Ollama Endpoint &amp; Model Configuration ({directOllama?.model || directModelSelect || 'qwen2.5:0.5b'})
+                </h2>
+                <p className="text-[11px] font-mono-tabular text-[#B39DDB]">
+                  Endpoint: {directOllama?.baseUrl || 'http://127.0.0.1:11434'} · Mode: {directOllama?.source === 'browser-direct' ? 'Browser Direct Localhost' : 'Server / Tunnel'} · No API key required
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void checkDirectOllama()}
+                  disabled={checkingDirectOllama}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#00B8D4]/40 bg-[#00B8D4]/10 text-xs font-medium text-[#00B8D4] hover:bg-[#00B8D4] hover:text-[#141417] cursor-pointer"
+                >
+                  {checkingDirectOllama ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                  <span>Check Live Status</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handlePullDirectOllama()}
+                  disabled={pullingDirectOllama}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent-2)] text-white text-xs font-medium hover:bg-[#00B8D4] hover:text-[#141417] disabled:opacity-50 cursor-pointer"
+                >
+                  {pullingDirectOllama ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                  <span>Pull {directModelSelect || directOllama?.model || 'qwen2.5:0.5b'}</span>
+                </button>
+              </div>
+            </div>
+
+            <form onSubmit={handleSaveOllamaConfig} className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end rounded-lg border border-white/10 bg-[var(--bg)] p-3.5 text-xs">
+              <div className="md:col-span-4">
+                <label className="block text-[11px] text-[#B39DDB] mb-1">Default Ollama Model (Quinn / Llama)</label>
+                <select
+                  value={directModelSelect}
+                  onChange={(e) => setDirectModelSelect(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg bg-[var(--surface)] border border-white/15 text-xs text-[#E0E0E0] focus:outline-none focus:border-[#00B8D4]"
+                >
+                  <option value="qwen2.5:0.5b">qwen2.5:0.5b (Quinn · Ultra-fast Local)</option>
+                  <option value="llama3.2:3b">llama3.2:3b (Llama 3.2 · Balanced)</option>
+                  {directOllama?.models
+                    ?.filter((m) => m !== 'qwen2.5:0.5b' && m !== 'llama3.2:3b')
+                    .map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div className="md:col-span-6">
+                <label className="block text-[11px] text-[#B39DDB] mb-1">
+                  Server / Tunnel Ollama URL (for Agents, Workflows &amp; Cloud Run)
+                </label>
+                <input
+                  type="url"
+                  dir="ltr"
+                  value={directEndpointInput}
+                  onChange={(e) => setDirectEndpointInput(e.target.value)}
+                  placeholder="https://your-ollama-tunnel.example.com (leave blank for 127.0.0.1:11434)"
+                  className="w-full px-3 py-2 rounded-lg bg-[var(--surface)] border border-white/15 text-xs font-mono-tabular text-[#E0E0E0] focus:outline-none focus:border-[#00B8D4]"
+                />
+              </div>
+              <div className="md:col-span-2">
+                <button
+                  type="submit"
+                  disabled={savingOllamaConfig}
+                  className="w-full px-3 py-2 rounded-lg border border-[#00B8D4] bg-[#00B8D4]/15 text-xs font-medium text-[#00B8D4] hover:bg-[#00B8D4] hover:text-[#141417] disabled:opacity-50 cursor-pointer"
+                >
+                  {savingOllamaConfig ? 'Saving...' : 'Save Endpoint'}
+                </button>
+              </div>
+            </form>
+
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+              <div className="rounded-lg border border-white/10 bg-[var(--bg)] p-3">
+                <div className="text-[#B39DDB]">Connection</div>
+                <div className={`font-mono-tabular font-semibold mt-0.5 ${directOllama?.connected ? 'text-[#4ADE80]' : 'text-[#FF80AB]'}`}>
+                  {directOllama?.connected ? (directOllama.source === 'browser-direct' ? 'Connected (Browser)' : 'Connected') : 'Unreachable'}
+                </div>
+              </div>
+              <div className="rounded-lg border border-white/10 bg-[var(--bg)] p-3">
+                <div className="text-[#B39DDB]">Target Model</div>
+                <div className="font-mono-tabular font-semibold text-[#E0E0E0] mt-0.5">
+                  {directOllama?.model || directModelSelect || 'qwen2.5:0.5b'}
+                </div>
+              </div>
+              <div className="rounded-lg border border-white/10 bg-[var(--bg)] p-3">
+                <div className="text-[#B39DDB]">Readiness</div>
+                <div className={`font-mono-tabular font-semibold mt-0.5 ${directOllama?.ready ? 'text-[#4ADE80]' : 'text-[#FBBF24]'}`}>
+                  {directOllama?.ready ? 'Ready' : directOllama?.connected ? 'Pull Model Needed' : 'Offline'}
+                </div>
+              </div>
+              <div className="rounded-lg border border-white/10 bg-[var(--bg)] p-3">
+                <div className="text-[#B39DDB]">Detected Models</div>
+                <div className="font-mono-tabular text-[#00B8D4] mt-0.5 truncate">
+                  {directOllama?.models && directOllama.models.length > 0
+                    ? directOllama.models.join(', ')
+                    : 'None detected'}
+                </div>
+              </div>
+            </div>
+
+            <form onSubmit={handleRunDirectOllamaChat} className="space-y-2.5 border-t border-white/10 pt-4">
+              <label className="block text-xs text-[#B39DDB]">
+                Direct Ollama Chat Test ({directOllama?.source === 'browser-direct' ? 'Browser Localhost 127.0.0.1:11434' : '/api/v1/providers/ollama/chat'})
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={directChatPrompt}
+                  onChange={(e) => setDirectChatPrompt(e.target.value)}
+                  className="flex-1 px-3 py-2 rounded-lg bg-[var(--bg)] border border-white/15 text-xs text-[#E0E0E0] focus:outline-none focus:border-[#00B8D4]"
+                />
+                <button
+                  type="submit"
+                  disabled={runningDirectChat}
+                  className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg border border-[#00B8D4] bg-[#00B8D4]/15 text-xs font-medium text-[#00B8D4] hover:bg-[#00B8D4] hover:text-[#141417] disabled:opacity-50 cursor-pointer shrink-0"
+                >
+                  {runningDirectChat ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                  <span>Run Direct Ollama Chat</span>
+                </button>
+              </div>
+              {directChatReply && (
+                <div className="rounded-lg border border-[#00B8D4]/30 bg-[var(--bg)] p-3 text-xs text-[#E0E0E0] whitespace-pre-wrap">
+                  {directChatReply}
                 </div>
               )}
             </form>

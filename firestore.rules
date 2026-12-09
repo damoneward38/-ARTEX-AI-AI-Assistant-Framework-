@@ -178,6 +178,26 @@ service cloud.firestore {
         data.updatedAt == request.time;
     }
 
+    function isValidBusinessRecord(data, userId, recordId) {
+      return data.keys().hasAll(['ownerUid', 'id', 'recordType', 'title', 'status', 'payload', 'originalCreatedAt', 'originalUpdatedAt', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerUid', 'id', 'recordType', 'title', 'status', 'payload', 'originalCreatedAt', 'originalUpdatedAt', 'createdAt', 'updatedAt']) &&
+        data.ownerUid is string && data.ownerUid == userId && data.ownerUid.size() <= 128 &&
+        data.id is string && data.id == recordId && isValidId(data.id) &&
+        data.recordType in [
+          'engagement', 'finding', 'invoice', 'subscription', 'contract', 'scheduled_job', 'revenue_model',
+          'bh_organization', 'bh_contact', 'bh_pipeline', 'bh_deal', 'bh_product', 'bh_invoice',
+          'bh_recurring', 'bh_contract', 'bh_engagement', 'bh_finding', 'bh_comm', 'bh_job', 'bh_integration'
+        ] &&
+        data.title is string && data.title.size() <= 240 &&
+        data.status is string && data.status.size() <= 64 &&
+        data.payload is map && data.payload.size() <= 45 &&
+        data.originalCreatedAt is string && data.originalCreatedAt.size() >= 1 && data.originalCreatedAt.size() <= 64 &&
+        data.originalUpdatedAt is string && data.originalUpdatedAt.size() >= 1 && data.originalUpdatedAt.size() <= 64 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
     match /admins/{adminUid} {
       allow get: if isVerifiedUser() && request.auth.uid == adminUid;
       allow list, write: if false;
@@ -365,6 +385,30 @@ service cloud.firestore {
           hasValidParentUser(userId) &&
           incoming().diff(existing()).affectedKeys().hasOnly(['conversationId', 'filename', 'mimeType', 'sizeBytes', 'textContent', 'updatedAt']);
         allow delete: if isValidId(userId) && isValidId(documentId) &&
+          (isOwner(userId) || isAdmin()) && hasValidParentUser(userId);
+      }
+
+      match /businessRecords/{recordId} {
+        allow get: if isValidId(userId) && isValidId(recordId) &&
+          (isOwner(userId) || isAdmin()) && hasValidParentUser(userId);
+        allow list: if isValidId(userId) && isVerifiedUser() &&
+          existing().ownerUid == request.auth.uid && hasValidParentUser(userId);
+        allow create: if isValidId(userId) && isValidId(recordId) &&
+          isOwner(userId) &&
+          isValidBusinessRecord(incoming(), userId, recordId) &&
+          incoming().createdAt == request.time &&
+          hasValidParentUser(userId);
+        allow update: if isValidId(userId) && isValidId(recordId) &&
+          (isOwner(userId) || isAdmin()) &&
+          isValidBusinessRecord(incoming(), userId, recordId) &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().id == existing().id &&
+          incoming().recordType == existing().recordType &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().originalCreatedAt == existing().originalCreatedAt &&
+          hasValidParentUser(userId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'status', 'payload', 'originalUpdatedAt', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(recordId) &&
           (isOwner(userId) || isAdmin()) && hasValidParentUser(userId);
       }
 

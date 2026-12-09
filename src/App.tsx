@@ -13,6 +13,8 @@ import { MemoryView } from './components/workspace/MemoryView';
 import { WorkflowsView } from './components/workspace/WorkflowsView';
 import { BusinessHubView } from './components/workspace/BusinessHubView';
 import { AdminView } from './components/workspace/AdminView';
+import { PriceWallGate } from './components/workspace/PriceWallGate';
+import type { OrgEntitlementSummary, WorkspaceCountsSnapshot } from './shared/entitlements';
 import {
   FirebaseProvider,
   useFirebaseAuth,
@@ -20,6 +22,7 @@ import {
 } from './components/FirebaseProvider';
 import { apiRequest } from './lib/api';
 import {
+  countBusinessRecordsInBundle,
   hydrateAndSyncWorkspace,
   loadLocalBackupMirror,
   recordCloudBackupSnapshot,
@@ -70,9 +73,35 @@ function AppContent() {
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [restoringSession, setRestoringSession] = useState(true);
-  const [currentPlan, setCurrentPlan] = useState<PlanId>('core-essential');
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('work');
+  const [currentPlan, setCurrentPlan] = useState<PlanId>('free');
+  const [workspaceCounts, setWorkspaceCounts] = useState<WorkspaceCountsSnapshot | null>(null);
+  const [entitlements, setEntitlements] = useState<OrgEntitlementSummary | null>(null);
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(() => {
+    if (typeof window !== 'undefined') {
+      const qs = window.location.search + window.location.hash;
+      if (qs.includes('bundle=') || qs.includes('addons=') || qs.includes('paywall=')) {
+        return 'pricing';
+      }
+    }
+    return 'work';
+  });
   const [voiceTargetTab, setVoiceTargetTab] = useState<'work' | 'chat'>('work');
+
+  const refreshWorkspaceTelemetry = useCallback(async (activeToken: string) => {
+    try {
+      const [cnt, ent] = await Promise.all([
+        apiRequest<WorkspaceCountsSnapshot>('/workspace/counts', activeToken),
+        apiRequest<OrgEntitlementSummary>('/entitlements', activeToken),
+      ]);
+      setWorkspaceCounts(cnt);
+      setEntitlements(ent);
+      if (ent?.plan) {
+        setCurrentPlan(ent.plan);
+      }
+    } catch {
+      // Ignore transient network errors during background telemetry refresh
+    }
+  }, []);
 
   const {
     authReady,
@@ -135,7 +164,8 @@ function AppContent() {
           result.counts.workflows +
           result.counts.tasks +
           result.counts.conversations +
-          result.counts.documents;
+          result.counts.documents +
+          (result.counts.businessRecords || 0);
 
         // If container SQLite came up empty and Cloud Sync is not linked yet, recover from browser mirror if present
         if (
@@ -145,16 +175,16 @@ function AppContent() {
         ) {
           localMirrorAttemptedRef.current.add(activeUserId);
           const mirror = loadLocalBackupMirror(activeUserId);
-          if (
-            mirror &&
-            mirror.agents.length +
+          const mirrorTotal = mirror
+            ? mirror.agents.length +
               mirror.memories.length +
               mirror.workflows.length +
               mirror.tasks.length +
               mirror.conversations.length +
-              mirror.documents.length >
-              0
-          ) {
+              mirror.documents.length +
+              countBusinessRecordsInBundle(mirror)
+            : 0;
+          if (mirror && mirrorTotal > 0) {
             const restored = await restoreServerWorkspace(activeToken, mirror);
             const recoveredCount =
               restored.restored.agents +
@@ -163,7 +193,14 @@ function AppContent() {
               restored.restored.tasks +
               restored.restored.conversations +
               restored.restored.messages +
-              restored.restored.documents;
+              restored.restored.documents +
+              (restored.restored.engagements || 0) +
+              (restored.restored.findings || 0) +
+              (restored.restored.invoices || 0) +
+              (restored.restored.subscriptions || 0) +
+              (restored.restored.contracts || 0) +
+              (restored.restored.scheduledJobs || 0) +
+              (restored.restored.nativeHubRecords || 0);
             if (recoveredCount > 0) {
               result = await hydrateAndSyncWorkspace({
                 token: activeToken,
@@ -226,15 +263,7 @@ function AppContent() {
       );
     }
 
-    apiRequest<{ organization: { plan: PlanId } }>('/admin/overview', nextToken)
-      .then((data) => {
-        if (data?.organization?.plan) {
-          setCurrentPlan(data.organization.plan);
-        }
-      })
-      .catch(() => {
-        // Non-owner members may not access admin overview; keep fallback state
-      });
+    void refreshWorkspaceTelemetry(nextToken);
   };
 
   useEffect(() => {
@@ -292,6 +321,9 @@ function AppContent() {
     });
 
     const unsubUpdated = subscribeWorkspaceUpdated((scope) => {
+      if (token) {
+        void refreshWorkspaceTelemetry(token);
+      }
       if ((scope === 'plan' || scope === 'all') && token) {
         apiRequest<{ organization: { plan: PlanId } }>('/admin/overview', token)
           .then((data) => {
@@ -321,7 +353,7 @@ function AppContent() {
         debounceTimerRef.current = null;
       }
     };
-  }, [token, user?.id, runWorkspaceSync]);
+  }, [token, user?.id, runWorkspaceSync, refreshWorkspaceTelemetry]);
 
   useEffect(() => {
     if (activeTab === 'work' || activeTab === 'chat') {
@@ -355,7 +387,7 @@ function AppContent() {
     try {
       await signInWithGoogle();
       resetCloudSyncCache();
-      await runWorkspaceSync(token, user.id, { forceCloudPull: true });
+      await runWorkspaceSync(token, user.id, { forceCloudPull: true, saveSnapshot: true });
     } catch (err) {
       const msg = (err as Error).message || 'Google sign-in failed';
       if (!msg.includes('popup-closed-by-user')) {
@@ -410,6 +442,7 @@ function AppContent() {
         onChangeTheme={setTheme}
         t={t}
         user={user}
+        counts={workspaceCounts}
         onSignOut={handleSignOut}
         onTriggerSync={handleTriggerManualSync}
         onConnectGoogle={() => void handleConnectGoogle()}
@@ -430,6 +463,12 @@ function AppContent() {
           voice={voice}
           isVoiceTarget={voiceTargetTab === 'work'}
           isActive={activeTab === 'work'}
+          entitlements={entitlements}
+          onUnlocked={(next) => {
+            if (next) setEntitlements(next);
+            if (token) void refreshWorkspaceTelemetry(token);
+          }}
+          onOpenPriceWall={() => setActiveTab('pricing')}
         />
       </main>
 
@@ -467,7 +506,20 @@ function AppContent() {
           </div>
 
           <div className={activeTab === 'council' ? '' : 'hidden'}>
-            <CouncilView token={token} userId={user.id} t={t.council} />
+            {entitlements && !entitlements.unlockedFeatures.includes('council') ? (
+              <PriceWallGate
+                token={token}
+                feature="council"
+                entitlements={entitlements}
+                onUnlocked={(next) => {
+                  if (next) setEntitlements(next);
+                  void refreshWorkspaceTelemetry(token);
+                }}
+                onOpenFullStore={() => setActiveTab('pricing')}
+              />
+            ) : (
+              <CouncilView token={token} userId={user.id} t={t.council} />
+            )}
           </div>
 
           <div className={activeTab === 'memory' ? '' : 'hidden'}>
@@ -475,21 +527,47 @@ function AppContent() {
           </div>
 
           <div className={activeTab === 'workflows' ? '' : 'hidden'}>
-            <WorkflowsView
-              token={token}
-              userId={user.id}
-              t={t.workflows}
-              deleteLabel={t.common.deleteBtn}
-            />
+            {entitlements && !entitlements.unlockedFeatures.includes('workflows') ? (
+              <PriceWallGate
+                token={token}
+                feature="workflows"
+                entitlements={entitlements}
+                onUnlocked={(next) => {
+                  if (next) setEntitlements(next);
+                  void refreshWorkspaceTelemetry(token);
+                }}
+                onOpenFullStore={() => setActiveTab('pricing')}
+              />
+            ) : (
+              <WorkflowsView
+                token={token}
+                userId={user.id}
+                t={t.workflows}
+                deleteLabel={t.common.deleteBtn}
+              />
+            )}
           </div>
 
           <div className={activeTab === 'business' ? '' : 'hidden'}>
-            <BusinessHubView
-              token={token}
-              userId={user.id}
-              locale={locale}
-              onNavigateTab={setActiveTab}
-            />
+            {entitlements && !entitlements.unlockedFeatures.includes('business-hub') ? (
+              <PriceWallGate
+                token={token}
+                feature="business-hub"
+                entitlements={entitlements}
+                onUnlocked={(next) => {
+                  if (next) setEntitlements(next);
+                  void refreshWorkspaceTelemetry(token);
+                }}
+                onOpenFullStore={() => setActiveTab('pricing')}
+              />
+            ) : (
+              <BusinessHubView
+                token={token}
+                userId={user.id}
+                locale={locale}
+                onNavigateTab={setActiveTab}
+              />
+            )}
           </div>
 
           <div className={activeTab === 'pricing' ? '' : 'hidden'}>
@@ -498,7 +576,15 @@ function AppContent() {
               selectedPlan={currentPlan}
               onSelectPlan={setCurrentPlan}
               token={token}
-              onPlanSaved={setCurrentPlan}
+              entitlements={entitlements}
+              onEntitlementsChange={(next) => {
+                if (next) setEntitlements(next);
+                void refreshWorkspaceTelemetry(token);
+              }}
+              onPlanSaved={(plan) => {
+                setCurrentPlan(plan);
+                void refreshWorkspaceTelemetry(token);
+              }}
             />
           </div>
 
@@ -507,6 +593,12 @@ function AppContent() {
               token={token}
               userId={user.id}
               t={t.admin}
+              entitlements={entitlements}
+              onUnlocked={(next) => {
+                if (next) setEntitlements(next);
+                void refreshWorkspaceTelemetry(token);
+              }}
+              onOpenPriceWall={() => setActiveTab('pricing')}
               onConnectGoogle={() => void handleConnectGoogle()}
             />
           </div>

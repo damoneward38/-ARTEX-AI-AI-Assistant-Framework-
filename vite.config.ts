@@ -19,8 +19,9 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const rootDir = import.meta.dirname;
+          const distDir = path.resolve(rootDir, 'dist');
+          const srcAssets = path.resolve(rootDir, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
@@ -30,7 +31,33 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
+      },
+    },
+    build: {
+      chunkSizeWarningLimit: 700,
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              { name: 'vendor-firebase', test: /[\\/]node_modules[\\/].*firebase/, priority: 30 },
+              { name: 'vendor-icons', test: /[\\/]node_modules[\\/]lucide-react[\\/]/, priority: 25 },
+              { name: 'vendor-motion', test: /[\\/]node_modules[\\/]motion[\\/]/, priority: 25 },
+              { name: 'vendor-react', test: /[\\/]node_modules[\\/](?:react|react-dom)[\\/]/, priority: 25 },
+              { name: 'vendor-misc', test: /[\\/]node_modules[\\/]/, priority: 10 },
+              { name: 'app-catalog', test: /[\\/]src[\\/]shared[\\/]/, priority: 20 },
+              {
+                name: 'app-business-hub',
+                test: /(?:BusinessHubView|BusinessOpsPanels|NativeBusinessHubPanels|RevenueModelPanel|TelephonyPanel)/,
+                priority: 20,
+              },
+              { name: 'app-storefront', test: /(?:SecureStackStorefront|BuyBlogGuide)/, priority: 20 },
+              { name: 'app-admin', test: /AdminView/, priority: 20 },
+              { name: 'app-workspace-ops', test: /(?:CouncilView|LiveWorkView)/, priority: 20 },
+              { name: 'app-workspace', test: /[\\/]src[\\/]components[\\/]workspace[\\/]/, priority: 10 },
+            ],
+          },
+        },
       },
     },
     server: {

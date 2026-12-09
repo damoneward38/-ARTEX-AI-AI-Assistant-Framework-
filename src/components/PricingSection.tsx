@@ -1,14 +1,20 @@
 import React, { useState } from 'react';
-import { AlertCircle, CheckCircle2, ShieldCheck, SlidersHorizontal } from 'lucide-react';
+import { AlertCircle, CheckCircle2, ExternalLink, ShieldCheck, SlidersHorizontal } from 'lucide-react';
 import { PlanId, TranslationBundle } from '../i18n/translations';
 import { apiRequest } from '../lib/api';
 import { notifyWorkspaceUpdated } from '../lib/workspaceBridge';
+import type { OrgEntitlementSummary } from '../shared/entitlements';
+import { BuyBlogGuide } from './BuyBlogGuide';
+import { AllItemsPaywallCatalog } from './workspace/PriceWallGate';
+import { SecureStackStorefront } from './workspace/SecureStackStorefront';
 
 interface PricingSectionProps {
   t: TranslationBundle['pricing'];
   selectedPlan: PlanId;
   onSelectPlan?: (plan: PlanId) => void;
   token?: string | null;
+  entitlements?: OrgEntitlementSummary | null;
+  onEntitlementsChange?: (next?: OrgEntitlementSummary) => void;
   onPlanSaved?: (plan: PlanId) => void;
 }
 
@@ -17,20 +23,53 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
   selectedPlan,
   onSelectPlan,
   token,
+  entitlements,
+  onEntitlementsChange,
   onPlanSaved,
 }) => {
+  const [activeSection, setActiveSection] = useState<
+    'plans' | 'guide' | 'paywall' | 'bundles' | 'whitelabel'
+  >(() => {
+    if (typeof window !== 'undefined') {
+      const qs = window.location.search + window.location.hash;
+      if (qs.includes('bundle=') || qs.includes('addons=')) return 'bundles';
+      if (qs.includes('paywall=')) return 'paywall';
+    }
+    return 'plans';
+  });
   const [slaTier, setSlaTier] = useState<'none' | 'standard' | 'dedicated'>('none');
   const [apiRequestsK, setApiRequestsK] = useState<number>(10);
   const [apiRate, setApiRate] = useState<12 | 24>(12);
   const [savingId, setSavingId] = useState<PlanId | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [checkoutUrl, setCheckoutUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const handleActivatePlanFromBundle = async (planId: PlanId) => {
+    if (!token) {
+      onSelectPlan?.(planId);
+      return;
+    }
+    try {
+      await apiRequest('/admin/plan', token, {
+        method: 'PATCH',
+        body: JSON.stringify({ plan: planId, slaAddon: true }),
+      });
+      onSelectPlan?.(planId);
+      onPlanSaved?.(planId);
+      notifyWorkspaceUpdated('plan');
+      onEntitlementsChange?.();
+    } catch {
+      // Non-owner members still keep the recorded Business Ops invoice
+    }
+  };
 
   const slaAddonPrice = slaTier === 'standard' ? 50 : slaTier === 'dedicated' ? 120 : 0;
   const estimatedApiSpend = apiRequestsK * apiRate;
 
   const handleChoosePlan = async (planId: PlanId) => {
     setNotice(null);
+    setCheckoutUrl(null);
     setError(null);
 
     if (!token) {
@@ -40,17 +79,36 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
 
     setSavingId(planId);
     try {
-      await apiRequest('/admin/plan', token, {
-        method: 'PATCH',
+      const res = await apiRequest<{
+        url?: string;
+        activatedNatively?: boolean;
+        plan?: PlanId;
+        amount?: number;
+        invoiceId?: string;
+      }>('/billing/checkout', token, {
+        method: 'POST',
         body: JSON.stringify({
           plan: planId,
           slaAddon: slaTier !== 'none',
+          slaAmount: slaAddonPrice,
         }),
       });
-      onSelectPlan?.(planId);
-      onPlanSaved?.(planId);
-      setNotice(t.planUpdatedNotice);
-      notifyWorkspaceUpdated('plan');
+
+      if (res.url && res.url.startsWith('https://')) {
+        setCheckoutUrl(res.url);
+        setNotice(`Checkout session ready for ${planId.toUpperCase()} ($${res.amount ?? 0}).`);
+      } else {
+        const appliedPlan = res.plan || planId;
+        onSelectPlan?.(appliedPlan);
+        onPlanSaved?.(appliedPlan);
+        setNotice(
+          `${t.planUpdatedNotice} (${appliedPlan.toUpperCase()}${
+            typeof res.amount === 'number' && res.amount > 0 ? ` · $${res.amount}/mo recorded` : ''
+          })`
+        );
+        notifyWorkspaceUpdated('all');
+        onEntitlementsChange?.();
+      }
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -71,17 +129,133 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
           </p>
         </div>
         <div className="font-mono-tabular text-xs text-[#00B8D4] shrink-0">
-          {t.coreRange}
+          {entitlements
+            ? `${entitlements.activePlanPriceLabel} · ${entitlements.unlockedPluginCount}/${entitlements.totalPluginCount} plugins`
+            : t.coreRange}
         </div>
       </div>
+
+      {/* Pricing View Switcher */}
+      <div className="flex flex-wrap items-center gap-1.5 bg-[#232327] border border-white/10 p-1.5 rounded-xl w-fit">
+        <button
+          type="button"
+          onClick={() => setActiveSection('plans')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+            activeSection === 'plans'
+              ? 'bg-[#00B8D4] text-[#1A1A1D]'
+              : 'text-[#E0E0E0]/75 hover:text-white'
+          }`}
+        >
+          Platform Monthly Plans
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveSection('guide')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+            activeSection === 'guide'
+              ? 'bg-[#00B8D4] text-[#1A1A1D]'
+              : 'text-[#E0E0E0]/75 hover:text-white'
+          }`}
+        >
+          Buy Guide &amp; ROI
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveSection('paywall')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+            activeSection === 'paywall'
+              ? 'bg-[#00B8D4] text-[#1A1A1D]'
+              : 'text-[#E0E0E0]/75 hover:text-white'
+          }`}
+        >
+          Price Wall &amp; Single SKUs
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveSection('bundles')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+            activeSection === 'bundles'
+              ? 'bg-[#00B8D4] text-[#1A1A1D]'
+              : 'text-[#E0E0E0]/75 hover:text-white'
+          }`}
+        >
+          Secure-Stack 43-Plugin Bundles
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveSection('whitelabel')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+            activeSection === 'whitelabel'
+              ? 'bg-[#00B8D4] text-[#1A1A1D]'
+              : 'text-[#E0E0E0]/75 hover:text-white'
+          }`}
+        >
+          White-Label Partner Kit
+        </button>
+      </div>
+
+      {activeSection === 'guide' && (
+        <BuyBlogGuide
+          selectedPlan={selectedPlan}
+          onSelectPlan={(planId) => void handleChoosePlan(planId)}
+          onOpenBundles={() => setActiveSection('bundles')}
+          onOpenPaywallCatalog={() => setActiveSection('paywall')}
+        />
+      )}
+
+      {activeSection === 'paywall' && (
+        <AllItemsPaywallCatalog
+          token={token}
+          entitlements={entitlements || null}
+          onUnlocked={(next) => {
+            onEntitlementsChange?.(next);
+          }}
+        />
+      )}
+
+      {activeSection === 'bundles' && (
+        <SecureStackStorefront
+          mode="bundles"
+          token={token}
+          entitlements={entitlements}
+          onUnlocked={(next) => onEntitlementsChange?.(next)}
+          onActivatePlan={handleActivatePlanFromBundle}
+        />
+      )}
+
+      {activeSection === 'whitelabel' && (
+        <SecureStackStorefront
+          mode="whitelabel"
+          token={token}
+          entitlements={entitlements}
+          onUnlocked={(next) => onEntitlementsChange?.(next)}
+          onActivatePlan={handleActivatePlanFromBundle}
+        />
+      )}
+
+      {activeSection === 'plans' && (
+        <>
 
       {notice && (
         <div
           role="status"
-          className="flex items-center gap-2 rounded-lg border border-[#00B8D4]/40 bg-[#00B8D4]/10 p-3.5 text-xs text-[#E0E0E0]"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#00B8D4]/40 bg-[#00B8D4]/10 p-3.5 text-xs text-[#E0E0E0]"
         >
-          <CheckCircle2 className="w-4 h-4 text-[#00B8D4] shrink-0" aria-hidden="true" />
-          <span>{notice}</span>
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-[#00B8D4] shrink-0" aria-hidden="true" />
+            <span>{notice}</span>
+          </div>
+          {checkoutUrl && (
+            <a
+              href={checkoutUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#00B8D4] text-[#141417] font-semibold whitespace-nowrap shrink-0"
+            >
+              <span>Complete Checkout</span>
+              <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+            </a>
+          )}
         </div>
       )}
 
@@ -356,22 +530,31 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
               </ul>
             </div>
 
-            <button
-              type="button"
-              disabled={savingId === t.whiteLabelPlan.id}
-              onClick={() => handleChoosePlan(t.whiteLabelPlan.id)}
-              className={`w-full py-2.5 px-4 min-h-[42px] rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
-                selectedPlan === t.whiteLabelPlan.id
-                  ? 'bg-[#00B8D4] text-[#1A1A1D]'
-                  : 'bg-[#8A003C] text-white hover:bg-[#00B8D4] hover:text-[#1A1A1D]'
-              }`}
-            >
-              {savingId === t.whiteLabelPlan.id
-                ? t.savingPlanBtn
-                : selectedPlan === t.whiteLabelPlan.id
-                ? t.selectedPlanLabel
-                : t.selectPlanBtn}
-            </button>
+            <div className="space-y-2.5">
+              <button
+                type="button"
+                onClick={() => setActiveSection('whitelabel')}
+                className="w-full py-2 px-4 rounded-lg border border-white/15 bg-[#1A1A1D] text-xs font-semibold text-[#00B8D4] hover:border-[#00B8D4] transition-colors whitespace-nowrap cursor-pointer"
+              >
+                Configure Partner Storefront &amp; Export HTML
+              </button>
+              <button
+                type="button"
+                disabled={savingId === t.whiteLabelPlan.id}
+                onClick={() => handleChoosePlan(t.whiteLabelPlan.id)}
+                className={`w-full py-2.5 px-4 min-h-[42px] rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                  selectedPlan === t.whiteLabelPlan.id
+                    ? 'bg-[#00B8D4] text-[#1A1A1D]'
+                    : 'bg-[#8A003C] text-white hover:bg-[#00B8D4] hover:text-[#1A1A1D]'
+                }`}
+              >
+                {savingId === t.whiteLabelPlan.id
+                  ? t.savingPlanBtn
+                  : selectedPlan === t.whiteLabelPlan.id
+                  ? t.selectedPlanLabel
+                  : t.selectPlanBtn}
+              </button>
+            </div>
           </article>
 
           {/* Implementation & Consulting */}
@@ -455,6 +638,8 @@ export const PricingSection: React.FC<PricingSectionProps> = ({
           </p>
         </div>
       </section>
+        </>
+      )}
     </div>
   );
 };

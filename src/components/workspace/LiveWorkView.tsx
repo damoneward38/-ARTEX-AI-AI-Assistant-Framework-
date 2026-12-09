@@ -9,6 +9,7 @@ import {
   History,
   Layers,
   Loader2,
+  Lock,
   Maximize2,
   Mic,
   MicOff,
@@ -60,7 +61,10 @@ import type {
   StageProgressState,
   UploadedDocumentMeta,
 } from '../../shared/plugins';
+import type { OrgEntitlementSummary } from '../../shared/entitlements';
+import { SECURE_STACK_PLUGINS } from '../../shared/secureStackCatalog';
 import type { AgentRecord } from './AgentsView';
+import { PriceWallGate } from './PriceWallGate';
 
 interface LiveWorkViewProps {
   token: string;
@@ -73,6 +77,9 @@ interface LiveWorkViewProps {
   voice: VoiceControls;
   isVoiceTarget?: boolean;
   isActive?: boolean;
+  entitlements?: OrgEntitlementSummary | null;
+  onUnlocked?: (next?: OrgEntitlementSummary) => void;
+  onOpenPriceWall?: () => void;
 }
 
 interface PaneMessage {
@@ -162,6 +169,9 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
   voice,
   isVoiceTarget,
   isActive = true,
+  entitlements,
+  onUnlocked,
+  onOpenPriceWall,
 }) => {
   const initialLayout = loadUserDraft<{ isSplit: boolean; activePaneId: 'A' | 'B' }>(
     userId,
@@ -208,6 +218,7 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
   const [dragActive, setDragActive] = useState(false);
   const [pluginSearch, setPluginSearch] = useState('');
   const [pluginCategory, setPluginCategory] = useState<'all' | PluginCategory>('all');
+  const [paywallPluginId, setPaywallPluginId] = useState<PluginId | null>(null);
 
   const filteredPlugins = plugins.filter((pl) => {
     if (pluginCategory !== 'all' && pl.category !== pluginCategory) return false;
@@ -540,7 +551,17 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
     voiceRef.current.notifyContinuousIdle();
   };
 
+  const isPluginUnlocked = (pluginId: PluginId): boolean => {
+    if (!entitlements) return true;
+    return entitlements.unlockedPlugins.includes(pluginId);
+  };
+
   const togglePluginSelection = (pluginId: PluginId) => {
+    if (!isPluginUnlocked(pluginId)) {
+      setPaywallPluginId((prev) => (prev === pluginId ? null : pluginId));
+      return;
+    }
+    setPaywallPluginId(null);
     updatePane(activePaneId, (p) => {
       const exists = p.selectedPluginIds.includes(pluginId);
       const next = exists
@@ -708,8 +729,24 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
     const effectiveProvider = selectedAgentObj ? selectedAgentObj.provider : currentPane.provider;
 
     try {
+      let useBrowserLocalOllama = false;
       if (effectiveProvider === 'ollama' && isLocalOllamaBridgeSelected()) {
-        const localModel = selectedAgentObj?.model || ARTEXLocalOllama.defaultModel;
+        const browserProbe = await ARTEXLocalOllama.probeBrowserOllamaUnified().catch(() => null);
+        if (browserProbe?.connected) {
+          useBrowserLocalOllama = true;
+        } else {
+          const serverStatus = await apiRequest<{ connected?: boolean }>(
+            '/providers/ollama/status',
+            token
+          ).catch(() => ({ connected: false }));
+          if (!serverStatus?.connected) {
+            useBrowserLocalOllama = true;
+          }
+        }
+      }
+
+      if (effectiveProvider === 'ollama' && useBrowserLocalOllama) {
+        const localModel = selectedAgentObj?.model || ARTEXLocalOllama.getPreferredModel();
         const stageId = `local-ollama-${Date.now()}`;
         const pluginLabel: PluginId = currentPane.selectedPluginIds[0] || 'scopesentry';
 
@@ -1549,23 +1586,40 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 max-h-72 overflow-y-auto pe-1">
             {filteredPlugins.map((pl) => {
               const selected = activePane.selectedPluginIds.includes(pl.id);
+              const unlocked = isPluginUnlocked(pl.id);
+              const commercial = SECURE_STACK_PLUGINS.find((c) => c.id === pl.id);
+              const priceLabel = commercial ? `$${commercial.annualPrice}/yr` : '$45/yr';
+
               return (
                 <button
                   key={pl.id}
                   type="button"
                   onClick={() => togglePluginSelection(pl.id)}
                   className={`text-start p-2.5 rounded-lg border transition-colors cursor-pointer ${
-                    selected
-                      ? 'border-[#00B8D4] bg-[#00B8D4]/15 text-[#E0E0E0]'
-                      : 'border-white/10 bg-[#1A1A1D] text-[#E0E0E0]/80 hover:border-white/25'
+                    !unlocked
+                      ? 'border-[#8A003C]/50 bg-[#1A1A1D] text-[#E0E0E0]/75 hover:border-[#FF80AB]'
+                      : selected
+                        ? 'border-[#00B8D4] bg-[#00B8D4]/15 text-[#E0E0E0]'
+                        : 'border-white/10 bg-[#1A1A1D] text-[#E0E0E0]/80 hover:border-white/25'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2 text-xs font-semibold">
                     <span className="truncate">
                       {locale === 'he' ? pl.nameHe : pl.nameEn}
                     </span>
-                    <span className="font-mono-tabular text-[11px] text-[#00B8D4]">
-                      {selected ? 'ON' : pl.category}
+                    <span
+                      className={`inline-flex items-center gap-1 font-mono-tabular text-[11px] shrink-0 ${
+                        !unlocked ? 'text-[#FF80AB]' : 'text-[#00B8D4]'
+                      }`}
+                    >
+                      {!unlocked ? (
+                        <>
+                          <Lock className="w-3 h-3" aria-hidden="true" />
+                          <span>{priceLabel}</span>
+                        </>
+                      ) : (
+                        <span>{selected ? 'ON' : pl.category}</span>
+                      )}
                     </span>
                   </div>
                   <p className="text-[11px] text-[#E0E0E0]/60 line-clamp-1 mt-0.5">
@@ -1575,6 +1629,29 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
               );
             })}
           </div>
+
+          {paywallPluginId && !isPluginUnlocked(paywallPluginId) && (
+            <div className="pt-2 border-t border-white/10">
+              <PriceWallGate
+                token={token}
+                feature="live-work-plugins"
+                pluginId={paywallPluginId}
+                entitlements={entitlements}
+                onUnlocked={(next) => {
+                  onUnlocked?.(next);
+                  const unlockedId = paywallPluginId;
+                  setPaywallPluginId(null);
+                  updatePane(activePaneId, (p) => ({
+                    ...p,
+                    selectedPluginIds: p.selectedPluginIds.includes(unlockedId)
+                      ? p.selectedPluginIds
+                      : [...p.selectedPluginIds, unlockedId],
+                  }));
+                }}
+                onOpenFullStore={onOpenPriceWall}
+              />
+            </div>
+          )}
         </div>
       )}
 
@@ -1728,9 +1805,9 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
                   <option value="anthropic">Anthropic</option>
                   <option value="ollama">Ollama</option>
                 </select>
-                {activePane.provider === 'ollama' && isLocalOllamaBridgeSelected() && (
+                {activePane.provider === 'ollama' && (
                   <span className="font-mono-tabular text-[11px] text-[#00B8D4] px-2 py-1 rounded-md border border-[#00B8D4]/30 bg-[#00B8D4]/10">
-                    Local 127.0.0.1:11435 · Offline
+                    Local Ollama · Bridge / Server
                   </span>
                 )}
               </>

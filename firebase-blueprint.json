@@ -161,6 +161,59 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerUid", "id", "label", "counts", "originalCreatedAt", "createdAt", "updatedAt"]
+    },
+    "BusinessRecord": {
+      "title": "BusinessRecord",
+      "description": "Synced CRM, billing, contract, revenue model, engagement, finding, or scheduler record.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recordType": {
+          "type": "string",
+          "enum": [
+            "engagement",
+            "finding",
+            "invoice",
+            "subscription",
+            "contract",
+            "scheduled_job",
+            "revenue_model",
+            "bh_organization",
+            "bh_contact",
+            "bh_pipeline",
+            "bh_deal",
+            "bh_product",
+            "bh_invoice",
+            "bh_recurring",
+            "bh_contract",
+            "bh_engagement",
+            "bh_finding",
+            "bh_comm",
+            "bh_job",
+            "bh_integration"
+          ]
+        },
+        "title": { "type": "string", "minLength": 0, "maxLength": 240 },
+        "status": { "type": "string", "minLength": 0, "maxLength": 64 },
+        "payload": { "type": "object", "description": "Native business record payload map" },
+        "originalCreatedAt": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "originalUpdatedAt": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid",
+        "id",
+        "recordType",
+        "title",
+        "status",
+        "payload",
+        "originalCreatedAt",
+        "originalUpdatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -195,6 +248,10 @@
     "/users/{userId}/documents/{documentId}": {
       "schema": { "$ref": "#/entities/DocumentRecord" },
       "description": "Persisted uploaded files and extracted text scoped to userId."
+    },
+    "/users/{userId}/businessRecords/{recordId}": {
+      "schema": { "$ref": "#/entities/BusinessRecord" },
+      "description": "Persisted CRM, billing, contract, engagement, finding, revenue model, and scheduler records scoped to userId."
     },
     "/users/{userId}/backups/{backupId}": {
       "schema": { "$ref": "#/entities/BackupSnapshot" },

@@ -11,6 +11,7 @@ import {
   Database,
   GitBranch,
   Globe,
+  Lock,
   LogOut,
   MessageSquare,
   Palette,
@@ -19,6 +20,7 @@ import {
   Users,
 } from 'lucide-react';
 import { Locale, ThemeId, TranslationBundle, WorkspaceTab } from '../i18n/translations';
+import type { WorkspaceCountsSnapshot, WorkspaceFeatureKey } from '../shared/entitlements';
 import { AuthUser } from './AuthLanding';
 import { useFirebaseAuth } from './FirebaseProvider';
 
@@ -31,6 +33,7 @@ interface WorkspaceSidebarProps {
   onChangeTheme: (next: ThemeId) => void;
   t: TranslationBundle;
   user: AuthUser;
+  counts?: WorkspaceCountsSnapshot | null;
   onSignOut: () => void;
   onTriggerSync?: () => void;
   onConnectGoogle?: () => void;
@@ -64,7 +67,22 @@ const TAB_ORDER: WorkspaceTab[] = [
   'spectacle',
 ];
 
+const TAB_REQUIRED_FEATURE: Partial<Record<WorkspaceTab, WorkspaceFeatureKey>> = {
+  council: 'council',
+  workflows: 'workflows',
+  business: 'business-hub',
+};
+
 const THEME_OPTIONS: ThemeId[] = ['dark-breeze', 'gold-port', 'neon-shade'];
+
+function formatTabCounter(tab: WorkspaceTab, counts?: WorkspaceCountsSnapshot | null): string {
+  if (!counts) return '—';
+  if (tab === 'pricing') {
+    return `${counts.unlockedPluginCount}/${counts.totalPluginCount}`;
+  }
+  const value = counts[tab];
+  return typeof value === 'number' ? value.toLocaleString() : '0';
+}
 
 export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   activeTab,
@@ -75,6 +93,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
   onChangeTheme,
   t,
   user,
+  counts,
   onSignOut,
   onTriggerSync,
   onConnectGoogle,
@@ -86,7 +105,8 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
       syncStatus.counts.workflows +
       syncStatus.counts.tasks +
       syncStatus.counts.conversations +
-      syncStatus.counts.documents
+      syncStatus.counts.documents +
+      (syncStatus.counts.businessRecords || 0)
     : 0;
 
   return (
@@ -94,9 +114,16 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
       {/* Mobile Header */}
       <header className="lg:hidden sticky top-0 z-30 bg-[var(--bg)]/95 backdrop-blur-sm border-b border-white/10 px-4 py-2.5 flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2">
-          <span className="font-display text-base font-bold tracking-wider text-[var(--accent-1)] whitespace-nowrap shrink-0">
-            {t.brand}
-          </span>
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="font-display text-base font-bold tracking-wider text-[var(--accent-1)] whitespace-nowrap shrink-0">
+              {t.brand}
+            </span>
+            {counts && (
+              <span className="font-mono-tabular text-[11px] text-[#00B8D4] whitespace-nowrap truncate">
+                {counts.activePlanPriceLabel} · {counts.unlockedPluginCount}/{counts.totalPluginCount}
+              </span>
+            )}
+          </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
             <button
@@ -157,18 +184,25 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
         <nav aria-label="Workspace navigation" className="flex items-center gap-3 overflow-x-auto pb-0.5">
           {TAB_ORDER.map((tab) => {
             const active = activeTab === tab;
+            const reqFeature = TAB_REQUIRED_FEATURE[tab];
+            const locked =
+              Boolean(reqFeature && counts && !counts.unlockedFeatures.includes(reqFeature));
             return (
               <button
                 key={tab}
                 type="button"
                 onClick={() => onSelectTab(tab)}
-                className={`text-xs font-medium py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`inline-flex items-center gap-1.5 text-xs font-medium py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   active
                     ? 'text-[var(--accent-1)] border-[var(--accent-1)]'
                     : 'text-[var(--accent-3)] border-transparent hover:text-white'
                 }`}
               >
-                {t.nav[tab]}
+                <span>{t.nav[tab]}</span>
+                {locked && <Lock className="w-3 h-3 text-[#FF80AB]" aria-hidden="true" />}
+                <span className="font-mono-tabular text-[11px] opacity-80">
+                  {formatTabCounter(tab, counts)}
+                </span>
               </button>
             );
           })}
@@ -178,42 +212,82 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
       {/* Desktop Sidebar */}
       <aside
         aria-label="Workspace navigation"
-        className="hidden lg:flex flex-col justify-between sticky top-0 h-screen w-[250px] border-e border-white/10 px-5 py-7 select-none overflow-y-auto"
+        className="hidden lg:flex flex-col justify-between sticky top-0 h-screen w-[250px] border-e border-white/10 px-4 py-6 select-none overflow-y-auto"
         style={{
           background: 'var(--sidebar-grad)',
         }}
       >
-        <div className="flex flex-col gap-7">
+        <div className="flex flex-col gap-5">
           <div className="flex flex-col items-center">
             <span className="font-display text-2xl font-bold tracking-[0.14em] text-[var(--accent-1)] -rotate-6 transition-transform duration-200 hover:rotate-0 whitespace-nowrap">
               {t.brand}
             </span>
           </div>
 
-          <nav className="flex flex-col gap-1.5">
+          <nav className="flex flex-col gap-1">
             {TAB_ORDER.map((tab) => {
               const Icon = TAB_ICONS[tab];
               const active = activeTab === tab;
+              const reqFeature = TAB_REQUIRED_FEATURE[tab];
+              const locked =
+                Boolean(reqFeature && counts && !counts.unlockedFeatures.includes(reqFeature));
               return (
                 <button
                   key={tab}
                   type="button"
                   onClick={() => onSelectTab(tab)}
-                  className={`flex items-center gap-3 px-3.5 py-2.5 min-h-[40px] rounded-lg text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`flex items-center justify-between gap-2 px-3 py-2 min-h-[38px] rounded-lg text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
                     active
                       ? 'bg-[var(--accent-1)]/15 text-[var(--accent-1)] border border-[var(--accent-1)]/35'
                       : 'text-[var(--accent-3)] border border-transparent hover:text-[var(--text)] hover:bg-white/[0.05]'
                   }`}
                 >
-                  <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
-                  <span className="truncate">{t.nav[tab]}</span>
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span className="truncate">{t.nav[tab]}</span>
+                  </span>
+                  <span className="flex items-center gap-1.5 shrink-0 font-mono-tabular text-xs">
+                    {locked && (
+                      <Lock className="w-3 h-3 text-[#FF80AB]" aria-label="Paid tier required" />
+                    )}
+                    <span className={active ? 'text-[var(--accent-1)]' : 'text-[var(--text)]/70'}>
+                      {formatTabCounter(tab, counts)}
+                    </span>
+                  </span>
                 </button>
               );
             })}
           </nav>
         </div>
 
-        <div className="flex flex-col gap-2.5 border-t border-white/10 pt-4">
+        <div className="flex flex-col gap-2.5 border-t border-white/10 pt-3.5">
+          {counts && (
+            <button
+              type="button"
+              onClick={() => onSelectTab('pricing')}
+              className="text-start rounded-lg bg-[var(--bg)] border border-white/10 hover:border-[var(--accent-1)]/50 p-2.5 space-y-1 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-[var(--text)]/65">Plan Tier</span>
+                <span className="font-mono-tabular font-semibold text-[#00B8D4]">
+                  {counts.activePlanPriceLabel}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-[var(--text)]/65">Plugins Unlocked</span>
+                <span className="font-mono-tabular text-[var(--text)]">
+                  {counts.unlockedPluginCount} / {counts.totalPluginCount}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-[var(--text)]/65">Paid Ledger</span>
+                <span className="font-mono-tabular text-[#4ADE80]">
+                  ${counts.paidRevenueTotal.toLocaleString()}
+                </span>
+              </div>
+            </button>
+          )}
+
           <div className="text-xs text-[var(--text)]/75 truncate" title={user.email}>
             {user.email}
           </div>

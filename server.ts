@@ -9,6 +9,7 @@ import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import OpenAI from "openai";
 import Anthropic from "@anthropic-ai/sdk";
@@ -72,24 +73,92 @@ import {
 } from "./server/businessOps.ts";
 import type { ProviderSettingsRow } from "./server/businessOps.ts";
 import {
+  createBusinessHubRouter,
+  exportBusinessHubData,
+  restoreBusinessHubData,
+} from "./server/businessHub.ts";
+import {
+  getOllamaBaseUrl,
+  OLLAMA_DEFAULT_MODEL,
+  probeOllamaStatus,
+  runAgentAI,
+} from "./server/ollamaProvider.ts";
+import {
+  createProviderReadinessRouter,
+  registerLocalAIProvider,
+} from "./server/providerRegistry.ts";
+import {
+  buildTwimlGatherResponse,
+  buildTelephonySystemPrompt,
+  formatCallRow,
+  GhlVoiceAdapter,
+  isValidE164Phone,
+  loadCallerCrmContext,
+  normalizePhoneDigits,
+  parseAgentSpokenOutput,
+  TwilioTelephonyAdapter,
+  verifyTwilioRequestSignature,
+} from "./server/telephony.ts";
+import type {
+  TelephonyCallRecord,
+  TelephonyPendingAction,
+} from "./server/telephony.ts";
+import {
   DEFAULT_REVENUE_MODEL,
   compute12MonthProjection,
 } from "./src/shared/revenueModel.ts";
 import type { RevenueModelConfig } from "./src/shared/revenueModel.ts";
+import type { PlanId } from "./src/i18n/translations.ts";
+import {
+  computeUnlockedState,
+  getPlanDisplayPrice,
+  PLAN_PRICING_SKUS,
+  resolveAuthoritativeCheckoutLines,
+  SLA_ADDON_SKUS,
+  STANDALONE_FEATURE_SKUS,
+} from "./src/shared/entitlements.ts";
+import type {
+  EntitlementRecord,
+  OrgEntitlementSummary,
+  PaywallCheckoutItemInput,
+  ResolvedCheckoutLine,
+  WorkspaceCountsSnapshot,
+  WorkspaceFeatureKey,
+} from "./src/shared/entitlements.ts";
+import { SECURE_STACK_BUNDLES, SECURE_STACK_PLUGINS } from "./src/shared/secureStackCatalog.ts";
 
 const isProduction = process.env.NODE_ENV === "production";
 const port = Number(process.env.PORT || 3000);
-const runtimeJwtFallback = crypto.randomBytes(32).toString("hex");
-const jwtSecret = process.env.JWT_SECRET?.trim() || runtimeJwtFallback;
 
-const dbPath = path.resolve(process.env.DATABASE_PATH || "./data/artex.sqlite");
-fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-const db = new Database(dbPath);
-db.pragma("journal_mode = WAL");
-db.pragma("foreign_keys = ON");
-db.pragma("busy_timeout = 5000");
+function openDatabaseResilient(): Database.Database {
+  const candidates = [
+    path.resolve(process.env.DATABASE_PATH || "./data/artex.sqlite"),
+    path.join(os.tmpdir(), "artex-data", "artex.sqlite"),
+  ];
+  let lastError: unknown;
+  for (const candidate of candidates) {
+    try {
+      fs.mkdirSync(path.dirname(candidate), { recursive: true });
+      const instance = new Database(candidate);
+      instance.pragma("journal_mode = WAL");
+      instance.pragma("foreign_keys = ON");
+      instance.pragma("busy_timeout = 5000");
+      return instance;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Unable to initialize SQLite database");
+}
+
+const db = openDatabaseResilient();
 
 db.exec(`
+CREATE TABLE IF NOT EXISTS system_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS organizations (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -326,6 +395,13 @@ CREATE TABLE IF NOT EXISTS business_provider_settings (
   scheduler_timezone TEXT NOT NULL DEFAULT 'UTC',
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ollama_bridge_secrets (
+  organization_id TEXT PRIMARY KEY REFERENCES organizations(id) ON DELETE CASCADE,
+  encrypted_token BLOB NOT NULL,
+  encryption_iv BLOB NOT NULL,
+  encryption_tag BLOB NOT NULL,
+  updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS business_invoices (
   id TEXT PRIMARY KEY,
   organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -394,6 +470,42 @@ CREATE TABLE IF NOT EXISTS business_comm_logs (
   error_message TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS telephony_calls (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  provider TEXT NOT NULL DEFAULT 'twilio',
+  direction TEXT NOT NULL DEFAULT 'outbound',
+  mode TEXT NOT NULL DEFAULT 'interactive_session',
+  external_call_sid TEXT NOT NULL DEFAULT '',
+  from_number TEXT NOT NULL DEFAULT '',
+  to_number TEXT NOT NULL DEFAULT '',
+  contact_id TEXT NOT NULL DEFAULT '',
+  contact_name TEXT NOT NULL DEFAULT '',
+  agent_id TEXT NOT NULL DEFAULT '',
+  ai_provider TEXT NOT NULL DEFAULT 'gemini',
+  ai_model TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active',
+  muted INTEGER NOT NULL DEFAULT 0,
+  redirect_note TEXT NOT NULL DEFAULT '',
+  pending_action_json TEXT NOT NULL DEFAULT '',
+  created_task_ids TEXT NOT NULL DEFAULT '[]',
+  summary TEXT NOT NULL DEFAULT '',
+  briefing_markdown TEXT NOT NULL DEFAULT '',
+  started_at TEXT NOT NULL,
+  ended_at TEXT,
+  duration_seconds INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS telephony_turns (
+  id TEXT PRIMARY KEY,
+  call_id TEXT NOT NULL REFERENCES telephony_calls(id) ON DELETE CASCADE,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  speaker TEXT NOT NULL,
+  content TEXT NOT NULL,
+  action_taken TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS scheduled_jobs (
   id TEXT PRIMARY KEY,
   organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -441,6 +553,17 @@ CREATE TABLE IF NOT EXISTS business_billing_sync_events (
   detail TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS organization_entitlements (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  item_type TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  invoice_id TEXT NOT NULL DEFAULT '',
+  amount REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active',
+  granted_at TEXT NOT NULL,
+  UNIQUE(organization_id, item_type, item_id)
+);
 CREATE INDEX IF NOT EXISTS idx_tasks_org ON tasks(organization_id, status);
 CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_memories_org ON memories(organization_id, created_at);
@@ -457,6 +580,7 @@ CREATE INDEX IF NOT EXISTS idx_business_comms_org ON business_comm_logs(organiza
 CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due ON scheduled_jobs(enabled, next_run_at);
 CREATE INDEX IF NOT EXISTS idx_scheduled_job_runs_org ON scheduled_job_runs(organization_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_billing_sync_org ON business_billing_sync_events(organization_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_org_entitlements_org ON organization_entitlements(organization_id, status);
 `);
 
 const orgCols = db.prepare("PRAGMA table_info(organizations)").all() as Array<{ name: string }>;
@@ -468,6 +592,166 @@ const agentCols = db.prepare("PRAGMA table_info(agents)").all() as Array<{ name:
 if (!agentCols.some((c) => c.name === "plugin_ids")) {
   db.exec("ALTER TABLE agents ADD COLUMN plugin_ids TEXT NOT NULL DEFAULT '[]'");
 }
+
+const invoiceCols = db.prepare("PRAGMA table_info(business_invoices)").all() as Array<{ name: string }>;
+if (!invoiceCols.some((c) => c.name === "metadata_json")) {
+  db.exec("ALTER TABLE business_invoices ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'");
+}
+
+function resolveOrgEntitlements(org: string): OrgEntitlementSummary {
+  const orgRow = db
+    .prepare("SELECT plan FROM organizations WHERE id = ?")
+    .get(org) as { plan?: string } | undefined;
+  const plan = (orgRow?.plan || "free") as PlanId;
+
+  const entRows = db
+    .prepare(
+      "SELECT id, item_type, item_id, invoice_id, amount, granted_at FROM organization_entitlements WHERE organization_id = ? AND status = 'active' ORDER BY granted_at DESC"
+    )
+    .all(org) as Array<{
+      id: string;
+      item_type: EntitlementRecord["itemType"];
+      item_id: string;
+      invoice_id: string;
+      amount: number;
+      granted_at: string;
+    }>;
+
+  const activeEntitlements: EntitlementRecord[] = entRows.map((r) => ({
+    id: r.id,
+    itemType: r.item_type,
+    itemId: r.item_id,
+    invoiceId: r.invoice_id || "",
+    amount: Number(r.amount || 0),
+    grantedAt: r.granted_at,
+  }));
+
+  const unlocked = computeUnlockedState(plan, activeEntitlements);
+  const invStats = db
+    .prepare(
+      "SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total FROM business_invoices WHERE organization_id = ? AND status = 'paid'"
+    )
+    .get(org) as { cnt: number; total: number } | undefined;
+
+  let bhPaidTotal = 0;
+  let bhPaidCount = 0;
+  try {
+    const bhStats = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt,
+                COALESCE(SUM(CASE WHEN amount_paid > 0 THEN amount_paid ELSE total END), 0) AS total_paid
+         FROM bh_invoices
+         WHERE tenant_org_id = ? AND status = 'paid'`
+      )
+      .get(org) as { cnt: number; total_paid: number } | undefined;
+    bhPaidTotal = Number(Number(bhStats?.total_paid || 0).toFixed(2));
+    bhPaidCount = Number(bhStats?.cnt || 0);
+  } catch {
+    // bh_invoices table may not be initialized before router mount
+  }
+
+  return {
+    plan,
+    isPaid: unlocked.isPaid,
+    unlockedFeatures: unlocked.unlockedFeatures,
+    unlockedPlugins: unlocked.unlockedPlugins,
+    unlockedBundles: unlocked.unlockedBundles,
+    unlockedPluginCount: unlocked.unlockedPlugins.length,
+    totalPluginCount: PLUGIN_IDS.length,
+    activePlanPriceLabel: getPlanDisplayPrice(plan, unlocked.unlockedBundles),
+    paidInvoicesCount: Number(invStats?.cnt || 0) + bhPaidCount,
+    paidRevenueTotal: Number((Number(invStats?.total || 0) + bhPaidTotal).toFixed(2)),
+    activeEntitlements,
+  };
+}
+
+function fulfillCheckoutItems(
+  org: string,
+  userId: string | null,
+  invoiceId: string,
+  lines: ResolvedCheckoutLine[]
+): void {
+  const ts = now();
+  const upsertEnt = db.prepare(
+    `INSERT INTO organization_entitlements (id, organization_id, item_type, item_id, invoice_id, amount, status, granted_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'active', ?)
+     ON CONFLICT(organization_id, item_type, item_id)
+     DO UPDATE SET invoice_id = excluded.invoice_id, amount = excluded.amount, status = 'active', granted_at = excluded.granted_at`
+  );
+
+  let nextPlan: PlanId | null = null;
+  for (const line of lines) {
+    upsertEnt.run(uid(), org, line.type, line.id, invoiceId, line.amount, ts);
+    if (line.type === "plan") {
+      nextPlan = line.id as PlanId;
+    } else if (line.type === "bundle") {
+      if (line.id === "enterprise") nextPlan = "core-enterprise";
+      else if (line.id === "growth" && nextPlan !== "core-enterprise") nextPlan = "core-integrations";
+      else if (line.id === "starter" && !nextPlan) nextPlan = "core-essential";
+    }
+  }
+
+  if (nextPlan) {
+    db.prepare("UPDATE organizations SET plan = ? WHERE id = ?").run(nextPlan, org);
+  }
+  audit(org, userId, "paywall.unlocked", {
+    invoiceId,
+    items: lines.map((l) => `${l.type}:${l.id}`),
+  });
+}
+
+function requireFeatureEntitlement(feature: WorkspaceFeatureKey) {
+  return (req: AuthedRequest, res: Response, next: NextFunction) => {
+    const org = orgId(req);
+    const summary = resolveOrgEntitlements(org);
+    if (summary.unlockedFeatures.includes(feature)) {
+      next();
+      return;
+    }
+    const sku = STANDALONE_FEATURE_SKUS.find((s) => s.id === feature);
+    res.status(402).json({
+      error: `Price Wall: Unlock ${sku?.title || feature} ($${sku?.price ?? 49}${sku?.billingLabel || "/mo"}) or upgrade your tier to continue.`,
+      code: "PAYMENT_REQUIRED",
+      feature,
+      requiredAmount: sku?.price ?? 49,
+    });
+  };
+}
+
+function safeCount(sql: string, ...params: unknown[]): number {
+  try {
+    const row = db.prepare(sql).get(...params) as { count?: number } | undefined;
+    return Number(row?.count || 0);
+  } catch {
+    return 0;
+  }
+}
+
+function getOrCreateServerSecret(keyName: string, byteLength = 32): string {
+  const existing = db
+    .prepare("SELECT value FROM system_settings WHERE key = ?")
+    .get(keyName) as { value: string } | undefined;
+  if (existing?.value && /^[0-9a-f]{64}$/i.test(existing.value.trim())) {
+    return existing.value.trim();
+  }
+  const generated = crypto.randomBytes(byteLength).toString("hex");
+  db.prepare(
+    `INSERT INTO system_settings (key, value, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(key) DO NOTHING`
+  ).run(keyName, generated, new Date().toISOString());
+  const stored = db
+    .prepare("SELECT value FROM system_settings WHERE key = ?")
+    .get(keyName) as { value: string } | undefined;
+  return stored?.value || generated;
+}
+
+const jwtSecret = process.env.JWT_SECRET?.trim() || getOrCreateServerSecret("jwt_secret", 32);
+const vaultEncryptionKey = (() => {
+  const envKey = process.env.ARTEX_VAULT_KEY?.trim() || "";
+  if (/^[0-9a-f]{64}$/i.test(envKey)) return envKey;
+  return getOrCreateServerSecret("bh_vault_key", 32);
+})();
 
 interface AuthenticatedUser {
   id: string;
@@ -518,15 +802,29 @@ const allowedOrigins = new Set<string>(
 );
 
 app.use(
-  cors({
-    origin: (origin, callback) => {
-      if (!origin || allowedOrigins.has(origin)) {
-        callback(null, true);
-        return;
-      }
-      callback(null, false);
-    },
-    credentials: true,
+  cors((req, callback) => {
+    const origin = req.headers.origin;
+    if (!origin) {
+      callback(null, { origin: true, credentials: true });
+      return;
+    }
+    if (allowedOrigins.has(origin)) {
+      callback(null, { origin: true, credentials: true });
+      return;
+    }
+    try {
+      const parsed = new URL(origin);
+      const reqHost = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim();
+      const trustedHost =
+        (reqHost && parsed.host === reqHost) ||
+        parsed.hostname === "localhost" ||
+        parsed.hostname === "127.0.0.1" ||
+        parsed.hostname.endsWith(".run.app") ||
+        parsed.hostname.endsWith(".aistudio.google.com");
+      callback(null, { origin: trustedHost, credentials: true });
+    } catch {
+      callback(null, { origin: false, credentials: true });
+    }
   })
 );
 
@@ -618,6 +916,22 @@ async function handleStripeWebhookRequest(req: Request, res: Response, explicitO
         db.prepare(
           "UPDATE business_invoices SET status = 'paid', paid_at = ?, provider = 'stripe', external_ref = ?, updated_at = ? WHERE id = ? AND organization_id = ?"
         ).run(now(), session.id, now(), session.metadata.invoiceId, targetOrg);
+        const invRow = db
+          .prepare("SELECT metadata_json FROM business_invoices WHERE id = ? AND organization_id = ?")
+          .get(session.metadata.invoiceId, targetOrg) as { metadata_json?: string } | undefined;
+        if (invRow?.metadata_json) {
+          try {
+            const meta = JSON.parse(invRow.metadata_json) as { items?: PaywallCheckoutItemInput[] };
+            if (Array.isArray(meta.items) && meta.items.length > 0) {
+              const resolvedLines = resolveAuthoritativeCheckoutLines(meta.items);
+              if (resolvedLines.length > 0) {
+                fulfillCheckoutItems(targetOrg, null, session.metadata.invoiceId, resolvedLines);
+              }
+            }
+          } catch {
+            // Ignore malformed metadata_json
+          }
+        }
       }
       if (session.metadata?.subscriptionId) {
         db.prepare(
@@ -870,7 +1184,102 @@ function isConfiguredSecret(val?: string): boolean {
   return Boolean(val && val.trim() && !val.trim().startsWith("MY_"));
 }
 
-function providerReady(provider: string): boolean {
+function encryptBridgeSecret(plainToken: string): {
+  encrypted: Buffer;
+  iv: Buffer;
+  tag: Buffer;
+} {
+  const key = Buffer.from(vaultEncryptionKey, "hex");
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(plainToken, "utf8"), cipher.final()]);
+  return { encrypted, iv, tag: cipher.getAuthTag() };
+}
+
+function decryptBridgeSecret(row?: {
+  encrypted_token?: Buffer;
+  encryption_iv?: Buffer;
+  encryption_tag?: Buffer;
+}): string {
+  if (!row?.encrypted_token || !row?.encryption_iv || !row?.encryption_tag) return "";
+  try {
+    const key = Buffer.from(vaultEncryptionKey, "hex");
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(row.encryption_iv));
+    decipher.setAuthTag(Buffer.from(row.encryption_tag));
+    return Buffer.concat([decipher.update(Buffer.from(row.encrypted_token)), decipher.final()]).toString("utf8");
+  } catch {
+    return "";
+  }
+}
+
+function getOrgOllamaConfig(
+  tenantOrgId?: string | null
+): { baseUrl: string; model: string; bridgeToken: string } | null {
+  if (!tenantOrgId) return null;
+  try {
+    const row = db
+      .prepare("SELECT settings FROM bh_integration_settings WHERE tenant_org_id = ? AND provider = 'ollama'")
+      .get(tenantOrgId) as { settings?: string } | undefined;
+    const secretRow = db
+      .prepare("SELECT encrypted_token, encryption_iv, encryption_tag FROM ollama_bridge_secrets WHERE organization_id = ?")
+      .get(tenantOrgId) as
+      | { encrypted_token?: Buffer; encryption_iv?: Buffer; encryption_tag?: Buffer }
+      | undefined;
+    const bridgeToken = decryptBridgeSecret(secretRow);
+    if (!row?.settings && !bridgeToken) return null;
+    const parsed = row?.settings
+      ? (JSON.parse(row.settings) as { baseUrl?: unknown; model?: unknown })
+      : {};
+    return {
+      baseUrl: typeof parsed.baseUrl === "string" ? parsed.baseUrl.trim() : "",
+      model: typeof parsed.model === "string" ? parsed.model.trim() : "",
+      bridgeToken,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveOrgOllamaConfig(
+  tenantOrgId: string,
+  config: { baseUrl: string; model: string; bridgeToken?: string; clearBridgeToken?: boolean }
+): void {
+  const ts = now();
+  const existingOrg = db
+    .prepare("SELECT id FROM bh_organizations WHERE tenant_org_id = ? ORDER BY created_at ASC LIMIT 1")
+    .get(tenantOrgId) as { id: string } | undefined;
+
+  db.prepare(
+    `INSERT INTO bh_integration_settings
+     (id, tenant_org_id, organization_id, provider, enabled, settings, updated_at)
+     VALUES (?, ?, ?, 'ollama', 1, ?, ?)
+     ON CONFLICT (tenant_org_id, provider)
+     DO UPDATE SET enabled = 1, settings = excluded.settings, updated_at = excluded.updated_at`
+  ).run(
+    uid(),
+    tenantOrgId,
+    existingOrg?.id || null,
+    JSON.stringify({ baseUrl: config.baseUrl, model: config.model }),
+    ts
+  );
+
+  if (config.clearBridgeToken) {
+    db.prepare("DELETE FROM ollama_bridge_secrets WHERE organization_id = ?").run(tenantOrgId);
+  } else if (typeof config.bridgeToken === "string" && config.bridgeToken.trim().length > 0) {
+    const sealed = encryptBridgeSecret(config.bridgeToken.trim());
+    db.prepare(
+      `INSERT INTO ollama_bridge_secrets (organization_id, encrypted_token, encryption_iv, encryption_tag, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(organization_id) DO UPDATE SET
+         encrypted_token = excluded.encrypted_token,
+         encryption_iv = excluded.encryption_iv,
+         encryption_tag = excluded.encryption_tag,
+         updated_at = excluded.updated_at`
+    ).run(tenantOrgId, sealed.encrypted, sealed.iv, sealed.tag, ts);
+  }
+}
+
+function providerReady(provider: string, tenantOrgId?: string): boolean {
   switch (provider) {
     case "gemini":
       return isConfiguredSecret(process.env.GEMINI_API_KEY);
@@ -878,8 +1287,15 @@ function providerReady(provider: string): boolean {
       return isConfiguredSecret(process.env.OPENAI_API_KEY);
     case "anthropic":
       return isConfiguredSecret(process.env.ANTHROPIC_API_KEY);
-    case "ollama":
-      return isConfiguredSecret(process.env.OLLAMA_URL);
+    case "ollama": {
+      try {
+        const cfg = getOrgOllamaConfig(tenantOrgId);
+        getOllamaBaseUrl(cfg?.baseUrl || undefined);
+        return true;
+      } catch {
+        return false;
+      }
+    }
     default:
       return false;
   }
@@ -939,12 +1355,14 @@ interface ParsedUpstreamError {
 
 function parseUpstreamApiError(err: unknown): ParsedUpstreamError {
   const rawMessage = (err as Error)?.message || String(err || "Unknown error");
-  let statusCode = Number(
-    (err as { statusCode?: number; status?: number; code?: number })?.statusCode ||
-      (err as { status?: number; code?: number })?.status ||
-      (err as { code?: number })?.code ||
-      0
-  );
+  const candidateCodes = [
+    (err as { statusCode?: unknown })?.statusCode,
+    (err as { status?: unknown })?.status,
+    (err as { code?: unknown })?.code,
+  ]
+    .map((v) => Number(v))
+    .filter((n) => Number.isInteger(n) && n >= 400 && n < 600);
+  let statusCode = candidateCodes[0] || 0;
   let statusText = String((err as { statusText?: string })?.statusText || "");
   let cleanMessage = rawMessage;
 
@@ -958,7 +1376,7 @@ function parseUpstreamApiError(err: unknown): ParsedUpstreamError {
         code?: number;
       };
       const inner = parsed.error || parsed;
-      if (typeof inner.code === "number" && inner.code >= 400) {
+      if (typeof inner.code === "number" && inner.code >= 400 && inner.code < 600) {
         statusCode = inner.code;
       }
       if (typeof inner.status === "string" && inner.status) {
@@ -972,15 +1390,15 @@ function parseUpstreamApiError(err: unknown): ParsedUpstreamError {
     }
   }
 
-  if (!statusCode) {
-    if (
-      (err as Error)?.name === "TimeoutError" ||
-      (err as Error)?.name === "AbortError" ||
-      /operation was aborted|timed out/i.test(rawMessage)
-    ) {
-      statusCode = 504;
-      cleanMessage = "Upstream AI request timed out";
-    } else if (/high demand|UNAVAILABLE|503/i.test(rawMessage)) statusCode = 503;
+  if (
+    (err as Error)?.name === "TimeoutError" ||
+    (err as Error)?.name === "AbortError" ||
+    /operation was aborted|timed out/i.test(cleanMessage)
+  ) {
+    statusCode = 504;
+    cleanMessage = "Upstream AI request timed out";
+  } else if (!statusCode) {
+    if (/high demand|UNAVAILABLE|503/i.test(rawMessage)) statusCode = 503;
     else if (/RESOURCE_EXHAUSTED|429/i.test(rawMessage)) statusCode = 429;
     else if (/PERMISSION_DENIED|403/i.test(rawMessage)) statusCode = 403;
     else if (/NOT_FOUND|404/i.test(rawMessage)) statusCode = 404;
@@ -1118,14 +1536,16 @@ async function generate({
   prompt,
   history = [],
   systemInstruction,
+  organizationId,
 }: {
   provider: ProviderId;
   model?: string;
   prompt: string;
   history?: ChatHistoryEntry[];
   systemInstruction?: string;
+  organizationId?: string;
 }): Promise<string> {
-  if (!providerReady(provider)) {
+  if (!providerReady(provider, organizationId)) {
     throw new Error(`Provider ${provider} is not configured on the server`);
   }
 
@@ -1200,30 +1620,27 @@ async function generate({
       .map((c) => (c as { type: "text"; text: string }).text)
       .join("\n");
   } else if (provider === "ollama") {
-    const rawUrl = (process.env.OLLAMA_URL || "").trim().replace(/\/$/, "");
-    const parsed = new URL(rawUrl);
-    if (!["http:", "https:"].includes(parsed.protocol)) {
-      throw new Error("Invalid OLLAMA_URL protocol");
-    }
-    const response = await fetch(`${parsed.toString().replace(/\/$/, "")}/api/chat`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal: AbortSignal.timeout(120_000),
-      body: JSON.stringify({
-        model: model?.trim() || "qwen2.5:0.5b",
-        messages: [
-          ...(systemInstruction ? [{ role: "system", content: systemInstruction }] : []),
-          ...history.map((m) => ({ role: m.role, content: m.content })),
-          { role: "user", content: prompt },
-        ],
-        stream: false,
-      }),
+    const messages = [
+      ...(systemInstruction ? [{ role: "system" as const, content: systemInstruction }] : []),
+      ...history.map((m) => ({
+        role: (m.role === "assistant" ? "assistant" : m.role === "system" ? "system" : "user") as
+          | "system"
+          | "user"
+          | "assistant",
+        content: m.content,
+      })),
+      { role: "user" as const, content: prompt },
+    ];
+    const orgCfg = getOrgOllamaConfig(organizationId);
+    const result = await runAgentAI({
+      provider: "ollama",
+      model: model?.trim() || orgCfg?.model || OLLAMA_DEFAULT_MODEL,
+      baseUrl: orgCfg?.baseUrl || undefined,
+      bridgeToken: orgCfg?.bridgeToken || undefined,
+      messages,
+      temperature: 0.3,
     });
-    if (!response.ok) {
-      throw new Error(`Ollama returned HTTP ${response.status}`);
-    }
-    const result = (await response.json()) as { message?: { content?: string } };
-    output = result.message?.content || "";
+    output = result.content;
   }
 
   if (!output.trim()) {
@@ -1239,6 +1656,7 @@ async function generateStream({
   history = [],
   systemInstruction,
   inlineParts = [],
+  organizationId,
   onChunk,
 }: {
   provider: ProviderId;
@@ -1247,9 +1665,10 @@ async function generateStream({
   history?: ChatHistoryEntry[];
   systemInstruction?: string;
   inlineParts?: Array<{ inlineData: { mimeType: string; data: string } }>;
+  organizationId?: string;
   onChunk: (delta: string) => void;
 }): Promise<string> {
-  if (!providerReady(provider)) {
+  if (!providerReady(provider, organizationId)) {
     throw new Error(`Provider ${provider} is not configured on the server`);
   }
 
@@ -1324,7 +1743,7 @@ async function generateStream({
       }
     }
   } else {
-    output = await generate({ provider, model, prompt, history, systemInstruction });
+    output = await generate({ provider, model, prompt, history, systemInstruction, organizationId });
     onChunk(output);
   }
 
@@ -1338,7 +1757,7 @@ const DEFAULT_MODELS: Record<ProviderId, string> = {
   gemini: "gemini-4-hydrogen",
   openai: "gpt-4o-mini",
   anthropic: "claude-3-5-haiku-latest",
-  ollama: "qwen2.5:0.5b",
+  ollama: OLLAMA_DEFAULT_MODEL,
 };
 
 const workspaceContextSchema = z
@@ -1373,18 +1792,30 @@ const chatSchema = z.object({
   workspaceContext: workspaceContextSchema,
 });
 
-app.get("/api/v1/health", (_req, res) => {
-  const integrity = db.prepare("PRAGMA integrity_check").get() as {
-    integrity_check: string;
-  };
-  res.json({
-    status: "ok",
-    service: "ARTEX AI",
-    version: "2.0.0",
-    time: now(),
-    database: integrity.integrity_check,
-  });
-});
+const sendFastHealth = (_req: Request, res: Response) => {
+  try {
+    db.prepare("SELECT 1 AS ok").get();
+    res.json({
+      status: "ok",
+      service: "ARTEX AI",
+      version: "2.0.0",
+      mode: "native-local",
+      time: now(),
+      database: "ok",
+    });
+  } catch (err) {
+    res.status(503).json({
+      status: "degraded",
+      service: "ARTEX AI",
+      error: (err as Error).message || "database_unavailable",
+    });
+  }
+};
+
+app.get("/health", sendFastHealth);
+app.get("/healthz", sendFastHealth);
+app.get("/_ah/health", sendFastHealth);
+app.get("/api/v1/health", sendFastHealth);
 
 app.post(
   "/api/v1/auth/register",
@@ -1579,7 +2010,7 @@ app.post(
         (typeof decoded.name === "string" && decoded.name.trim()) ||
         normalizedEmail.split("@")[0] ||
         "ARTEX Workspace";
-      const chosenPlan = data.plan || "core-essential";
+      const chosenPlan = data.plan || "free";
       const randomPasswordHash = await bcrypt.hash(crypto.randomBytes(32).toString("hex"), 10);
 
       const createTx = db.transaction(() => {
@@ -1608,6 +2039,17 @@ app.post(
         firebaseUid: decoded.uid,
       });
     } else {
+      if (data.plan && data.plan !== "free") {
+        const existingOrg = db
+          .prepare("SELECT plan FROM organizations WHERE id = ?")
+          .get(user.organization_id) as { plan: string } | undefined;
+        if (existingOrg?.plan === "free") {
+          db.prepare("UPDATE organizations SET plan = ? WHERE id = ?").run(
+            data.plan,
+            user.organization_id
+          );
+        }
+      }
       audit(user.organization_id, user.id, "account.firebase_login", {
         firebaseUid: decoded.uid,
       });
@@ -1631,15 +2073,57 @@ app.post(
   })
 );
 
-app.get("/api/v1/models", auth, (_req, res) => {
-  res.json({
-    providers: (["gemini", "openai", "anthropic", "ollama"] as const).map((provider) => ({
-      provider,
-      configured: providerReady(provider),
-      defaultModel: DEFAULT_MODELS[provider],
-    })),
-  });
-});
+app.get(
+  "/api/v1/models",
+  auth,
+  asyncRoute(async (req, res) => {
+    const orgCfg = getOrgOllamaConfig(orgId(req));
+    const ollamaStatus = await probeOllamaStatus(
+      orgCfg?.model || DEFAULT_MODELS.ollama,
+      orgCfg?.baseUrl || undefined,
+      orgCfg?.bridgeToken || undefined
+    );
+    res.json({
+      providers: [
+        {
+          provider: "gemini",
+          configured: providerReady("gemini"),
+          defaultModel: DEFAULT_MODELS.gemini,
+          apiKeyRequired: true,
+          local: false,
+        },
+        {
+          provider: "openai",
+          configured: providerReady("openai"),
+          defaultModel: DEFAULT_MODELS.openai,
+          apiKeyRequired: true,
+          local: false,
+        },
+        {
+          provider: "anthropic",
+          configured: providerReady("anthropic"),
+          defaultModel: DEFAULT_MODELS.anthropic,
+          apiKeyRequired: true,
+          local: false,
+        },
+        {
+          provider: "ollama",
+          configured: ollamaStatus.configured,
+          connected: ollamaStatus.connected,
+          modelInstalled: ollamaStatus.modelInstalled,
+          ready: ollamaStatus.ready,
+          models: ollamaStatus.models,
+          defaultModel: ollamaStatus.model,
+          baseUrl: ollamaStatus.baseUrl,
+          customBaseUrl: orgCfg?.baseUrl || "",
+          apiKeyRequired: false,
+          local: true,
+          ...(ollamaStatus.error ? { error: ollamaStatus.error } : {}),
+        },
+      ],
+    });
+  })
+);
 
 app.post(
   "/api/v1/chat",
@@ -1724,6 +2208,7 @@ app.post(
         prompt: data.prompt,
         history,
         systemInstruction: workspaceSnapshot,
+        organizationId: orgId(req),
       });
     }
 
@@ -2192,6 +2677,7 @@ async function runTask(taskId: string, organizationId: string, userId: string) {
       model: agent.model,
       systemInstruction,
       prompt: promptText,
+      organizationId,
     });
     db.prepare(
       "UPDATE tasks SET status = 'completed', result = ?, updated_at = ? WHERE id = ?"
@@ -2264,6 +2750,7 @@ app.delete("/api/v1/tasks/:id", auth, (req: AuthedRequest, res) => {
 app.post(
   "/api/v1/council/run",
   auth,
+  requireFeatureEntitlement("council"),
   asyncRoute(async (req, res) => {
     const data = z
       .object({
@@ -2309,6 +2796,7 @@ app.post(
         model: agent.model,
         systemInstruction: sysInstruction,
         prompt: `Analyze this request independently. Give your conclusion, evidence, risks and uncertainties.\n\n${data.prompt}`,
+        organizationId: orgId(req),
       });
       results.push({ agentId: agent.id, agent: agent.name, answer });
     }
@@ -2317,6 +2805,7 @@ app.post(
       provider: validAgents[0].provider,
       model: validAgents[0].model,
       prompt: `Synthesize these independent agent responses. Identify agreement, disagreements, evidence gaps and a final recommendation.\n\n${JSON.stringify(results)}`,
+      organizationId: orgId(req),
     });
 
     audit(orgId(req), req.user!.id, "council.completed", {
@@ -2620,13 +3109,45 @@ app.post(
       ? parsePluginIdsColumn(selectedAgent.plugin_ids)
       : [];
 
-    const activePlugins = selectPluginsForRequest({
+    const entSummary = resolveOrgEntitlements(org);
+    if (data.pluginIds.length > 0) {
+      const lockedPlugins = data.pluginIds.filter(
+        (pid) => !entSummary.unlockedPlugins.includes(pid)
+      );
+      if (lockedPlugins.length > 0) {
+        const requiredAmount = lockedPlugins.reduce((sum, pid) => {
+          const item = SECURE_STACK_PLUGINS.find((p) => p.id === pid);
+          return sum + (item?.annualPrice || 45);
+        }, 0);
+        res.status(402).json({
+          error: `Price Wall: Unlock ${lockedPlugins.join(", ")} ($${requiredAmount}/yr) or upgrade your tier before running these plugins.`,
+          code: "PAYMENT_REQUIRED",
+          lockedPlugins,
+          requiredAmount,
+        });
+        return;
+      }
+    } else if (data.pipelineId !== "auto-adaptive" && !entSummary.unlockedFeatures.includes("live-work-plugins")) {
+      res.status(402).json({
+        error: "Price Wall: Unlock Live Work Security Pipelines ($49/mo) or a Starter/Essentials plan to run structured pipelines.",
+        code: "PAYMENT_REQUIRED",
+        feature: "live-work-plugins",
+        requiredAmount: 49,
+      });
+      return;
+    }
+
+    const activePluginsRaw = selectPluginsForRequest({
       pipelineId: data.pipelineId as PipelineId,
       requestedPluginIds: data.pluginIds,
       agentPluginIds: agentPlugins,
       prompt: data.prompt,
       documents,
     });
+    const activePlugins =
+      data.pluginIds.length > 0
+        ? activePluginsRaw
+        : activePluginsRaw.filter((pid) => entSummary.unlockedPlugins.includes(pid));
 
     const isConversationalWorkspaceTurn =
       data.pipelineId === "auto-adaptive" &&
@@ -2820,6 +3341,7 @@ app.post(
             history: idx === 0 ? history : [],
             systemInstruction,
             inlineParts: idx === 0 ? inlineParts : [],
+            organizationId: orgId(req),
             onChunk: (delta) => {
               stageState.output += delta;
               emit({
@@ -3129,14 +3651,29 @@ app.post(
       return;
     }
 
+    if (!isConfiguredSecret(process.env.GEMINI_API_KEY)) {
+      res.json({
+        audioBase64: null,
+        mimeType: null,
+        voiceName: data.voiceName,
+        fallback: "browser",
+        reason: "tts_unavailable",
+        retryAfterMs: 300_000,
+      });
+      return;
+    }
+
     const ttsAi = getTtsGeminiClient();
     const ttsCandidates = [
       "gemini-2.5-flash-preview-tts",
       "gemini-2.5-pro-preview-tts",
-      "gemini-3.8-flash-lite-tts",
       "gemini-3.1-flash-tts-preview",
-      "gemini-3.8-flash-tts",
     ];
+
+    let clientAborted = false;
+    req.once("close", () => {
+      if (!res.writableEnded) clientAborted = true;
+    });
 
     let usedTtsModel = "gemini-2.5-flash-preview-tts";
     let response;
@@ -3164,15 +3701,24 @@ app.post(
             },
           });
         },
-        () => true,
-        6_500
+        () => !clientAborted,
+        10_000
       );
     } catch (err) {
+      if (clientAborted || res.writableEnded) {
+        return;
+      }
       const parsed = parseUpstreamApiError(err);
-      const retryAfterMs =
-        (err as { retryAfterMs?: number })?.retryAfterMs ||
-        (parsed.statusCode === 429 ? DEFAULT_QUOTA_COOLDOWN_MS : 120_000);
-      if (parsed.statusCode === 429 || parsed.statusCode === 503 || parsed.statusCode === 504) {
+      const isQuota = parsed.statusCode === 429;
+      const retryAfterMs = isQuota
+        ? (err as { retryAfterMs?: number })?.retryAfterMs || DEFAULT_QUOTA_COOLDOWN_MS
+        : 60_000;
+      if (
+        isQuota ||
+        parsed.statusCode >= 500 ||
+        parsed.statusCode === 404 ||
+        /aborted|timed out/i.test(parsed.cleanMessage)
+      ) {
         ttsQuotaBlockedUntil = Date.now() + Math.min(retryAfterMs, MAX_QUOTA_COOLDOWN_MS);
         if (Date.now() - lastTtsQuotaWarnAt > 300_000) {
           lastTtsQuotaWarnAt = Date.now();
@@ -3180,7 +3726,7 @@ app.post(
             JSON.stringify({
               level: "warn",
               statusCode: parsed.statusCode,
-              message: "Cloud TTS unavailable or quota exhausted; using browser speech fallback.",
+              message: `Cloud TTS unavailable (${parsed.cleanMessage}); using browser speech fallback.`,
               retryAfterMs,
               path: req.path,
               time: now(),
@@ -3192,7 +3738,7 @@ app.post(
           mimeType: null,
           voiceName: data.voiceName,
           fallback: "browser",
-          reason: "tts_quota_exhausted",
+          reason: isQuota ? "tts_quota_exhausted" : "tts_unavailable",
           retryAfterMs,
         });
         return;
@@ -3330,7 +3876,7 @@ app.delete("/api/v1/memory/:id", auth, (req: AuthedRequest, res) => {
   res.status(204).end();
 });
 
-app.post("/api/v1/workflows", auth, owner, (req: AuthedRequest, res) => {
+app.post("/api/v1/workflows", auth, owner, requireFeatureEntitlement("workflows"), (req: AuthedRequest, res) => {
   const data = z
     .object({
       name: z.string().min(2).max(100),
@@ -3380,6 +3926,7 @@ app.get("/api/v1/workflows", auth, (req: AuthedRequest, res) => {
 app.post(
   "/api/v1/workflows/:id/run",
   auth,
+  requireFeatureEntitlement("workflows"),
   asyncRoute(async (req, res) => {
     const workflow = db
       .prepare("SELECT * FROM workflows WHERE id = ? AND organization_id = ? AND enabled = 1")
@@ -3465,7 +4012,7 @@ app.get("/api/v1/analytics/usage", auth, (req: AuthedRequest, res) => {
   );
 });
 
-app.get("/api/v1/audit", auth, owner, (req: AuthedRequest, res) => {
+app.get("/api/v1/audit", auth, owner, requireFeatureEntitlement("api-keys-audit"), (req: AuthedRequest, res) => {
   res.json(
     db
       .prepare(
@@ -3485,7 +4032,7 @@ app.get("/api/v1/api-keys", auth, owner, (req: AuthedRequest, res) => {
   );
 });
 
-app.post("/api/v1/api-keys", auth, owner, (req: AuthedRequest, res) => {
+app.post("/api/v1/api-keys", auth, owner, requireFeatureEntitlement("api-keys-audit"), (req: AuthedRequest, res) => {
   const name = z.string().min(2).max(80).parse(req.body.name);
   const secret = `artex_${crypto.randomBytes(32).toString("hex")}`;
   const keyId = uid();
@@ -3519,30 +4066,157 @@ app.delete("/api/v1/api-keys/:id", auth, owner, (req: AuthedRequest, res) => {
   res.status(204).end();
 });
 
+const PLAN_MONTHLY_PRICES: Record<string, { label: string; amount: number }> = {
+  free: { label: "Free Sandbox", amount: 0 },
+  "core-essential": { label: "Core Essential", amount: 129 },
+  "core-integrations": { label: "Core Integrations", amount: 179 },
+  "core-enterprise": { label: "Core Enterprise", amount: 229 },
+  "api-only": { label: "API-Only Plan", amount: 120 },
+  "white-label": { label: "White-Label Brand-Own", amount: 499 },
+};
+
 app.post(
   "/api/v1/billing/checkout",
   auth,
   asyncRoute(async (req, res) => {
-    if (!stripe || !process.env.STRIPE_PRICE_ID) {
-      res.status(503).json({ error: "Stripe billing is not configured" });
+    const body = z
+      .object({
+        plan: z
+          .enum([
+            "free",
+            "core-essential",
+            "core-integrations",
+            "core-enterprise",
+            "api-only",
+            "white-label",
+          ])
+          .optional(),
+        slaAddon: z.boolean().optional().default(false),
+        slaAmount: z.number().min(0).max(500).optional().default(0),
+      })
+      .parse(req.body ?? {});
+
+    const org = db
+      .prepare("SELECT id, name, plan, created_at FROM organizations WHERE id = ?")
+      .get(orgId(req)) as { id: string; name: string; plan: string; created_at: string } | undefined;
+    if (!org) {
+      res.status(404).json({ error: "Organization not found" });
       return;
     }
-    const org = db
-      .prepare("SELECT * FROM organizations WHERE id = ?")
-      .get(orgId(req)) as { id: string };
-    const baseUrl =
-      process.env.APP_URL && !process.env.APP_URL.startsWith("MY_")
-        ? process.env.APP_URL.replace(/\/$/, "")
-        : `http://localhost:${port}`;
-    const session = await stripe.checkout.sessions.create({
-      mode: "subscription",
-      line_items: [{ price: process.env.STRIPE_PRICE_ID, quantity: 1 }],
-      success_url: `${baseUrl}/?billing=success`,
-      cancel_url: `${baseUrl}/?billing=cancelled`,
-      client_reference_id: org.id,
-      metadata: { organizationId: org.id },
+
+    const secrets = resolveProviderSecrets(getProviderSettingsRow(org.id));
+    const stripeClient =
+      stripe ||
+      (secrets.stripeSecretKey ? new Stripe(secrets.stripeSecretKey) : null);
+    const priceId = secrets.stripeDefaultPriceId || process.env.STRIPE_PRICE_ID || "";
+
+    if (stripeClient && priceId) {
+      const baseUrl = resolveBaseAppUrl(req);
+      const session = await stripeClient.checkout.sessions.create({
+        mode: "subscription",
+        line_items: [{ price: priceId, quantity: 1 }],
+        success_url: `${baseUrl}/?billing=success`,
+        cancel_url: `${baseUrl}/?billing=cancelled`,
+        client_reference_id: org.id,
+        metadata: { organizationId: org.id },
+      });
+      res.json({
+        url: session.url,
+        activatedNatively: false,
+        plan: org.plan,
+      });
+      return;
+    }
+
+    const targetPlan =
+      body.plan || (org.plan === "free" ? "core-essential" : org.plan);
+    const tierInfo = PLAN_MONTHLY_PRICES[targetPlan] || PLAN_MONTHLY_PRICES["core-essential"];
+    const slaExtra = body.slaAddon ? Math.max(0, body.slaAmount || 50) : 0;
+    const totalAmount = Number((tierInfo.amount + slaExtra).toFixed(2));
+    const ts = now();
+    const invoiceId = uid();
+    const subId = uid();
+    const nextBillingDate = new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10);
+
+    const activateTx = db.transaction(() => {
+      db.prepare("UPDATE organizations SET plan = ? WHERE id = ?").run(targetPlan, org.id);
+
+      if (totalAmount > 0) {
+        db.prepare(
+          `INSERT INTO business_invoices
+           (id, organization_id, engagement_id, client_name, client_email, title, amount, currency, status, provider, external_ref, payment_url, due_date, paid_at, created_at, updated_at)
+           VALUES (?, ?, '', ?, ?, ?, ?, 'USD', 'paid', 'artex', ?, '', ?, ?, ?, ?)`
+        ).run(
+          invoiceId,
+          org.id,
+          org.name,
+          req.user?.email || "",
+          `ARTEX ${tierInfo.label}${slaExtra > 0 ? " + Enterprise SLA" : ""}`,
+          totalAmount,
+          `native_checkout_${invoiceId.slice(0, 8)}`,
+          ts.slice(0, 10),
+          ts,
+          ts,
+          ts
+        );
+
+        const existingSub = db
+          .prepare(
+            "SELECT id FROM business_subscriptions WHERE organization_id = ? AND plan_name LIKE 'ARTEX Platform:%' LIMIT 1"
+          )
+          .get(org.id) as { id: string } | undefined;
+
+        if (existingSub) {
+          db.prepare(
+            "UPDATE business_subscriptions SET plan_name = ?, amount = ?, status = 'active', next_billing_date = ?, updated_at = ? WHERE id = ?"
+          ).run(
+            `ARTEX Platform: ${tierInfo.label}${slaExtra > 0 ? " + SLA" : ""}`,
+            totalAmount,
+            nextBillingDate,
+            ts,
+            existingSub.id
+          );
+        } else {
+          db.prepare(
+            `INSERT INTO business_subscriptions
+             (id, organization_id, engagement_id, client_name, client_email, plan_name, amount, currency, interval_unit, status, provider, external_ref, checkout_url, next_billing_date, created_at, updated_at)
+             VALUES (?, ?, '', ?, ?, ?, ?, 'USD', 'monthly', 'active', 'artex', ?, '', ?, ?, ?)`
+          ).run(
+            subId,
+            org.id,
+            org.name,
+            req.user?.email || "",
+            `ARTEX Platform: ${tierInfo.label}${slaExtra > 0 ? " + SLA" : ""}`,
+            totalAmount,
+            `native_sub_${subId.slice(0, 8)}`,
+            nextBillingDate,
+            ts,
+            ts
+          );
+        }
+      }
     });
-    res.json({ url: session.url });
+
+    activateTx();
+    audit(org.id, req.user!.id, "billing.native_activated", {
+      plan: targetPlan,
+      amount: totalAmount,
+      slaAddon: Boolean(body.slaAddon),
+      invoiceId,
+    });
+
+    const updatedOrg = db
+      .prepare("SELECT id, name, plan, brand_voice, created_at FROM organizations WHERE id = ?")
+      .get(org.id);
+
+    res.json({
+      activatedNatively: true,
+      plan: targetPlan,
+      amount: totalAmount,
+      currency: "USD",
+      invoiceId: totalAmount > 0 ? invoiceId : null,
+      organization: updatedOrg,
+    });
   })
 );
 
@@ -3593,6 +4267,24 @@ app.patch("/api/v1/admin/plan", auth, owner, (req: AuthedRequest, res) => {
     })
     .parse(req.body);
   const org = orgId(req);
+  const current = resolveOrgEntitlements(org);
+  const entitledPlans = new Set<string>(["free", current.plan]);
+  for (const ent of current.activeEntitlements) {
+    if (ent.itemType === "plan") entitledPlans.add(ent.itemId);
+    if (ent.itemType === "bundle") {
+      if (ent.itemId === "starter") entitledPlans.add("core-essential");
+      if (ent.itemId === "growth") entitledPlans.add("core-integrations");
+      if (ent.itemId === "enterprise") entitledPlans.add("core-enterprise");
+    }
+  }
+  if (!entitledPlans.has(data.plan)) {
+    res.status(402).json({
+      error: `Price Wall: Complete checkout before activating ${data.plan.toUpperCase()}.`,
+      code: "PAYMENT_REQUIRED",
+    });
+    return;
+  }
+
   db.prepare("UPDATE organizations SET plan = ? WHERE id = ?").run(data.plan, org);
   audit(org, req.user!.id, "billing.plan_updated", {
     plan: data.plan,
@@ -3971,6 +4663,8 @@ app.get("/api/v1/workspace/backup/export", auth, (req: AuthedRequest, res) => {
       updatedAt: j.updated_at,
     })),
     revenueModel: getOrgRevenueModel(org),
+    entitlements: resolveOrgEntitlements(org).activeEntitlements,
+    nativeHub: exportBusinessHubData(db, org, vaultEncryptionKey),
   });
 });
 
@@ -4231,6 +4925,36 @@ app.post("/api/v1/workspace/backup/restore", auth, (req: AuthedRequest, res) => 
       .max(100)
       .default([]),
     revenueModel: z.record(z.string(), z.unknown()).optional(),
+    nativeHub: z
+      .object({
+        organizations: z.array(z.record(z.string(), z.unknown())).max(200).default([]),
+        contacts: z.array(z.record(z.string(), z.unknown())).max(400).default([]),
+        pipelines: z.array(z.record(z.string(), z.unknown())).max(100).default([]),
+        deals: z.array(z.record(z.string(), z.unknown())).max(400).default([]),
+        products: z.array(z.record(z.string(), z.unknown())).max(300).default([]),
+        invoices: z.array(z.record(z.string(), z.unknown())).max(300).default([]),
+        recurringPlans: z.array(z.record(z.string(), z.unknown())).max(200).default([]),
+        contracts: z.array(z.record(z.string(), z.unknown())).max(200).default([]),
+        engagements: z.array(z.record(z.string(), z.unknown())).max(200).default([]),
+        findings: z.array(z.record(z.string(), z.unknown())).max(300).default([]),
+        communications: z.array(z.record(z.string(), z.unknown())).max(300).default([]),
+        schedulerJobs: z.array(z.record(z.string(), z.unknown())).max(100).default([]),
+        integrationSettings: z.array(z.record(z.string(), z.unknown())).max(20).default([]),
+      })
+      .optional(),
+    entitlements: z
+      .array(
+        z.object({
+          id: z.string().min(1).max(128),
+          itemType: z.enum(["plan", "bundle", "plugin", "feature", "addon"]),
+          itemId: z.string().min(1).max(120),
+          amount: z.number().min(0).max(1_000_000).default(0),
+          invoiceId: z.string().max(128).optional().default(""),
+          grantedAt: z.string().max(64).optional(),
+        })
+      )
+      .max(200)
+      .default([]),
   });
 
   const data = backupSchema.parse(req.body);
@@ -4252,6 +4976,7 @@ app.post("/api/v1/workspace/backup/restore", auth, (req: AuthedRequest, res) => 
     subscriptions: 0,
     contracts: 0,
     scheduledJobs: 0,
+    nativeHubRecords: 0,
   };
 
   const restoreTx = db.transaction(() => {
@@ -4261,29 +4986,16 @@ app.post("/api/v1/workspace/backup/restore", auth, (req: AuthedRequest, res) => 
         .get(org) as { name: string; plan: string; brand_voice: string } | undefined;
       if (currentOrg) {
         if (data.overwriteOrg) {
-          db.prepare("UPDATE organizations SET name = ?, plan = ?, brand_voice = ? WHERE id = ?").run(
+          db.prepare("UPDATE organizations SET name = ?, brand_voice = ? WHERE id = ?").run(
             data.organization.name?.trim() || currentOrg.name,
-            data.organization.plan || currentOrg.plan,
             data.organization.brandVoice ?? currentOrg.brand_voice,
             org
           );
-        } else {
-          if (!currentOrg.brand_voice && data.organization.brandVoice) {
-            db.prepare("UPDATE organizations SET brand_voice = ? WHERE id = ?").run(
-              data.organization.brandVoice,
-              org
-            );
-          }
-          if (
-            data.organization.plan &&
-            currentOrg.plan === "free" &&
-            data.organization.plan !== "free"
-          ) {
-            db.prepare("UPDATE organizations SET plan = ? WHERE id = ?").run(
-              data.organization.plan,
-              org
-            );
-          }
+        } else if (!currentOrg.brand_voice && data.organization.brandVoice) {
+          db.prepare("UPDATE organizations SET brand_voice = ? WHERE id = ?").run(
+            data.organization.brandVoice,
+            org
+          );
         }
       }
     }
@@ -4639,6 +5351,61 @@ app.post("/api/v1/workspace/backup/restore", auth, (req: AuthedRequest, res) => 
         db.prepare(
           "INSERT INTO business_revenue_models (organization_id, model_json, updated_at) VALUES (?, ?, ?)"
         ).run(org, JSON.stringify(data.revenueModel), fallbackNow);
+      }
+    }
+
+    if (data.nativeHub) {
+      const nhCounts = restoreBusinessHubData(
+        db,
+        org,
+        userId,
+        vaultEncryptionKey,
+        data.nativeHub as unknown as Parameters<typeof restoreBusinessHubData>[4]
+      );
+      restored.nativeHubRecords =
+        nhCounts.organizations +
+        nhCounts.contacts +
+        nhCounts.pipelines +
+        nhCounts.deals +
+        nhCounts.products +
+        nhCounts.invoices +
+        nhCounts.recurringPlans +
+        nhCounts.contracts +
+        nhCounts.engagements +
+        nhCounts.findings +
+        nhCounts.communications +
+        nhCounts.schedulerJobs;
+    }
+
+    // Restore entitlements backed by paid invoices inside this organization
+    if (Array.isArray(data.entitlements) && data.entitlements.length > 0) {
+      const upsertEnt = db.prepare(
+        `INSERT INTO organization_entitlements (id, organization_id, item_type, item_id, invoice_id, amount, status, granted_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'active', ?)
+         ON CONFLICT(organization_id, item_type, item_id) DO NOTHING`
+      );
+      for (const ent of data.entitlements) {
+        if (!ent.invoiceId) continue;
+        const paidInv = db
+          .prepare("SELECT id FROM business_invoices WHERE id = ? AND organization_id = ? AND status = 'paid'")
+          .get(ent.invoiceId, org);
+        if (paidInv) {
+          upsertEnt.run(
+            ent.id,
+            org,
+            ent.itemType,
+            ent.itemId,
+            ent.invoiceId,
+            ent.amount,
+            ent.grantedAt || fallbackNow
+          );
+          if (ent.itemType === "plan") {
+            db.prepare("UPDATE organizations SET plan = ? WHERE id = ? AND plan = 'free'").run(
+              ent.itemId,
+              org
+            );
+          }
+        }
       }
     }
   });
@@ -5311,7 +6078,7 @@ app.get("/api/v1/business/engagements", auth, (req: AuthedRequest, res) => {
   );
 });
 
-app.post("/api/v1/business/engagements", auth, (req: AuthedRequest, res) => {
+app.post("/api/v1/business/engagements", auth, requireFeatureEntitlement("business-hub"), (req: AuthedRequest, res) => {
   const data = z
     .object({
       clientName: z.string().min(1).max(180),
@@ -5918,29 +6685,39 @@ function buildBusinessReadinessReport(org: string) {
   const twilioConfigured = maskedProviders.hasTwilioCredentials;
   const resendConfigured = Boolean(secrets.resendApiKey && secrets.resendFromEmail);
 
-  const revenueConnected = stripeKeyConfigured || ghlConfigured || invoiceStats.total > 0;
-  const recurringConnected =
-    (stripeKeyConfigured && (stripePriceConfigured || activeSubs.length > 0)) ||
-    activeSubs.length > 0;
-  const contractsConnected = true; // Built-in ARTEX SHA-256 E-Signature workflow is active
-  const externalCommsConnected = twilioConfigured || resendConfigured || ghlConfigured;
+  const bhInvoiceCount = (
+    db.prepare("SELECT COUNT(*) AS count FROM bh_invoices WHERE tenant_org_id = ?").get(org) as { count: number }
+  ).count;
+  const bhRecurringCount = (
+    db.prepare("SELECT COUNT(*) AS count FROM bh_recurring_plans WHERE tenant_org_id = ? AND status = 'active'").get(org) as { count: number }
+  ).count;
+  const bhContractStats = db
+    .prepare(
+      `SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN status = 'signed' THEN 1 ELSE 0 END), 0) AS signed_count
+       FROM bh_contracts WHERE tenant_org_id = ?`
+    )
+    .get(org) as { total: number; signed_count: number };
+  const bhCommCount = (
+    db.prepare("SELECT COUNT(*) AS count FROM bh_communications WHERE tenant_org_id = ?").get(org) as { count: number }
+  ).count;
+
+  const revenueConnected = true; // Native SQLite Invoice & Payment Ledger always ready; Stripe/GHL optional
+  const recurringConnected = true; // Native Recurring Retainer Ledger always ready; Stripe optional
+  const contractsConnected = true; // Built-in ARTEX SHA-256 E-Signature workflow active
+  const externalCommsConnected = true; // Native Activity Comms Log active; Twilio/Resend/GHL optional
   const schedulerConnected = maskedProviders.schedulerEnabled;
 
   return {
     revenue: {
       connected: revenueConnected,
-      status: stripeKeyConfigured ? "stripe_connected" : ghlConfigured ? "ghl_connected" : invoiceStats.total > 0 ? "ledger_active" : "not_configured",
+      status: stripeKeyConfigured ? "stripe_connected" : ghlConfigured ? "ghl_connected" : "native_active",
       summary: stripeKeyConfigured
-        ? `Stripe Checkout + ARTEX Invoice Ledger active (${invoiceStats.total} invoices, $${Number(invoiceStats.paid_total || 0).toFixed(2)} collected).`
-        : ghlConfigured
-        ? `GoHighLevel Invoices + ARTEX Invoice Ledger active (${invoiceStats.total} invoices).`
-        : invoiceStats.total > 0
-        ? `ARTEX Invoice Ledger active (${invoiceStats.total} invoices, $${Number(invoiceStats.open_total || 0).toFixed(2)} open). Connect Stripe for instant Checkout links.`
-        : "Create an invoice or connect Stripe / GoHighLevel to enable revenue collection.",
+        ? `Native Invoice & Payment Ledger + Stripe Checkout active (${invoiceStats.total + bhInvoiceCount} invoices, $${Number(invoiceStats.paid_total || 0).toFixed(2)} collected).`
+        : `Native Invoice & Payment Ledger active (${invoiceStats.total + bhInvoiceCount} invoices, $${Number(invoiceStats.open_total || 0).toFixed(2)} open). External payment gateways optional.`,
       metrics: {
         stripeConfigured: stripeKeyConfigured,
         ghlConfigured,
-        invoiceCount: invoiceStats.total,
+        invoiceCount: invoiceStats.total + bhInvoiceCount,
         paidTotal: Number(invoiceStats.paid_total || 0),
         openTotal: Number(invoiceStats.open_total || 0),
       },
@@ -5948,22 +6725,16 @@ function buildBusinessReadinessReport(org: string) {
     recurringRevenue: {
       connected: recurringConnected,
       status:
-        stripeKeyConfigured && activeSubs.length > 0
+        stripeKeyConfigured && (activeSubs.length > 0 || bhRecurringCount > 0)
           ? "stripe_recurring"
-          : stripeKeyConfigured && stripePriceConfigured
-          ? "stripe_plan_ready"
-          : activeSubs.length > 0
-          ? "retainer_ledger_active"
-          : "not_configured",
+          : "native_retainer_ledger",
       summary:
-        activeSubs.length > 0
-          ? `${activeSubs.length} active retainer plan(s) tracked ($${mrr.toFixed(2)} MRR)${stripeKeyConfigured ? " · Stripe Recurring Checkout ready" : ""}.`
-          : stripeKeyConfigured && stripePriceConfigured
-          ? "Stripe Subscription billing configured and ready for recurring plans."
-          : "Add a recurring retainer plan or Stripe recurring billing configuration to track MRR.",
+        activeSubs.length + bhRecurringCount > 0
+          ? `${activeSubs.length + bhRecurringCount} active retainer plan(s) tracked ($${mrr.toFixed(2)} MRR)${stripeKeyConfigured ? " · Stripe Recurring Checkout ready" : " · Native ledger active"}.`
+          : "Native Recurring Billing Plan Ledger active ($0 MRR tracked; Stripe optional).",
       metrics: {
-        activeSubscriptions: activeSubs.length,
-        totalSubscriptions: subStats.length,
+        activeSubscriptions: activeSubs.length + bhRecurringCount,
+        totalSubscriptions: subStats.length + bhRecurringCount,
         mrr: Number(mrr.toFixed(2)),
         arr: Number((mrr * 12).toFixed(2)),
         stripePriceConfigured,
@@ -5972,38 +6743,40 @@ function buildBusinessReadinessReport(org: string) {
     contracts: {
       connected: contractsConnected,
       status: maskedProviders.hasEsignWebhookSecret ? "hybrid_esign" : "artex_esign",
-      summary: `ARTEX SHA-256 E-Signature & Contract workflow active (${contractStats.signed_count}/${contractStats.total} signed)${maskedProviders.hasEsignWebhookSecret ? " · Webhook verification enabled" : ""}.`,
+      summary: `ARTEX SHA-256 E-Signature & Contract vault active (${contractStats.signed_count + bhContractStats.signed_count}/${contractStats.total + bhContractStats.total} signed).`,
       metrics: {
         provider: maskedProviders.contractsProvider,
-        totalContracts: contractStats.total,
-        signedContracts: contractStats.signed_count,
+        totalContracts: contractStats.total + bhContractStats.total,
+        signedContracts: contractStats.signed_count + bhContractStats.signed_count,
         webhookSecretConfigured: maskedProviders.hasEsignWebhookSecret,
       },
     },
     externalCommunications: {
       connected: externalCommsConnected,
-      status: externalCommsConnected ? "connected" : "not_configured",
-      summary: externalCommsConnected
-        ? `Active channels: ${[
-            twilioConfigured ? "Twilio Voice & SMS" : null,
-            resendConfigured ? "Resend Email" : null,
-            ghlConfigured ? "GoHighLevel Email/SMS" : null,
-          ]
-            .filter(Boolean)
-            .join(", ")} (${commStats.total} logged dispatches).`
-        : "Configure Twilio (Voice/SMS), Resend (Email), or GoHighLevel to enable outbound communications.",
+      status: twilioConfigured || resendConfigured || ghlConfigured ? "native_plus_external" : "native_logged",
+      summary: `Native Communications Log active (${commStats.total + bhCommCount} logged entries)${
+        twilioConfigured || resendConfigured || ghlConfigured
+          ? ` + External: ${[
+              twilioConfigured ? "Twilio Voice/SMS" : null,
+              resendConfigured ? "Resend Email" : null,
+              ghlConfigured ? "GoHighLevel" : null,
+            ]
+              .filter(Boolean)
+              .join(", ")}`
+          : " · Twilio/Resend/GHL optional."
+      }`,
       metrics: {
         twilioConfigured,
         resendConfigured,
         ghlConfigured,
-        dispatchCount: commStats.total,
+        dispatchCount: commStats.total + bhCommCount,
       },
     },
     scheduledOperations: {
       connected: schedulerConnected,
       status: schedulerConnected ? (jobStats.enabled_count > 0 ? "running" : "engine_ready") : "paused",
       summary: schedulerConnected
-        ? `Background worker active (30s tick) · ${jobStats.enabled_count} enabled job(s) of ${jobStats.total} configured.`
+        ? `Background worker active (30s tick) · ${jobStats.enabled_count} enabled job(s) · Registered handlers ready.`
         : "Background scheduler paused by workspace policy.",
       metrics: {
         engineRunning: Boolean(schedulerTimer),
@@ -6235,6 +7008,21 @@ app.patch("/api/v1/business/invoices/:id", auth, (req: AuthedRequest, res) => {
     req.params.id,
     org
   );
+
+  if (nextStatus === "paid" && typeof existing.metadata_json === "string" && existing.metadata_json.trim()) {
+    try {
+      const meta = JSON.parse(existing.metadata_json) as { items?: PaywallCheckoutItemInput[] };
+      if (Array.isArray(meta.items) && meta.items.length > 0) {
+        const resolvedLines = resolveAuthoritativeCheckoutLines(meta.items);
+        if (resolvedLines.length > 0) {
+          fulfillCheckoutItems(org, req.user?.id || null, String(existing.id), resolvedLines);
+        }
+      }
+    } catch {
+      // Ignore malformed metadata
+    }
+  }
+
   res.json({ updated: true, status: nextStatus, paidAt });
 });
 
@@ -6809,6 +7597,1198 @@ app.post(
   })
 );
 
+// =========================================================================
+// ARTEX AI — TELEPHONY AGENT INTEGRATION (Twilio + Modular GoHighLevel Voice)
+// =========================================================================
+
+function getWebhookPublicBaseUrl(req: Request): string {
+  const configuredEnv = (
+    process.env.TWILIO_VOICE_WEBHOOK_BASE_URL ||
+    process.env.APP_URL ||
+    ""
+  ).trim();
+  if (
+    configuredEnv &&
+    configuredEnv !== "MY_APP_URL" &&
+    /^https?:\/\//i.test(configuredEnv)
+  ) {
+    return configuredEnv.replace(/\/$/, "");
+  }
+  const proto = String(req.header("x-forwarded-proto") || req.protocol || "https")
+    .split(",")[0]
+    .trim();
+  const host = String(req.header("x-forwarded-host") || req.get("host") || "").trim();
+  if (!host) return "";
+  return `${proto}://${host}`;
+}
+
+function resolveTwilioWebhookOrg(req: Request): {
+  org: string;
+  callRow: Record<string, unknown> | undefined;
+} {
+  const callIdParam = typeof req.query?.callId === "string" ? req.query.callId.trim() : "";
+  if (callIdParam) {
+    const row = db
+      .prepare("SELECT * FROM telephony_calls WHERE id = ?")
+      .get(callIdParam) as Record<string, unknown> | undefined;
+    if (row) {
+      return { org: String(row.organization_id), callRow: row };
+    }
+  }
+
+  const callSid = String(req.body?.CallSid || "").trim();
+  if (callSid) {
+    const row = db
+      .prepare("SELECT * FROM telephony_calls WHERE external_call_sid = ?")
+      .get(callSid) as Record<string, unknown> | undefined;
+    if (row) {
+      return { org: String(row.organization_id), callRow: row };
+    }
+  }
+
+  const orgParam = typeof req.query?.orgId === "string" ? req.query.orgId.trim() : "";
+  if (orgParam) {
+    const exists = db.prepare("SELECT id FROM organizations WHERE id = ?").get(orgParam) as
+      | { id: string }
+      | undefined;
+    if (exists) {
+      return { org: exists.id, callRow: undefined };
+    }
+  }
+
+  const calledDigits = normalizePhoneDigits(
+    String(req.body?.Called || req.body?.To || "")
+  );
+  if (calledDigits) {
+    const rows = db
+      .prepare("SELECT organization_id, twilio_from_number FROM business_provider_settings WHERE twilio_from_number != ''")
+      .all() as Array<{ organization_id: string; twilio_from_number: string }>;
+    const matched = rows.find(
+      (r) =>
+        normalizePhoneDigits(r.twilio_from_number) === calledDigits ||
+        (calledDigits.length >= 7 &&
+          normalizePhoneDigits(r.twilio_from_number).endsWith(calledDigits.slice(-7)))
+    );
+    if (matched) {
+      return { org: matched.organization_id, callRow: undefined };
+    }
+  }
+
+  return { org: "", callRow: undefined };
+}
+
+function getHydratedTelephonyCall(callId: string, org: string): TelephonyCallRecord | null {
+  const row = db
+    .prepare("SELECT * FROM telephony_calls WHERE id = ? AND organization_id = ?")
+    .get(callId, org) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  const turns = db
+    .prepare("SELECT * FROM telephony_turns WHERE call_id = ? AND organization_id = ? ORDER BY created_at ASC")
+    .all(callId, org) as Array<Record<string, unknown>>;
+  return formatCallRow(row, turns);
+}
+
+function insertTelephonyTurn(params: {
+  callId: string;
+  org: string;
+  speaker: "caller" | "agent" | "operator" | "system";
+  content: string;
+  actionTaken?: string;
+}): string {
+  const turnId = uid();
+  db.prepare(
+    "INSERT INTO telephony_turns (id, call_id, organization_id, speaker, content, action_taken, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+  ).run(
+    turnId,
+    params.callId,
+    params.org,
+    params.speaker,
+    params.content.slice(0, 8000),
+    (params.actionTaken || "").slice(0, 500),
+    now()
+  );
+  return turnId;
+}
+
+function createTaskFromTelephonyAction(params: {
+  org: string;
+  userId: string;
+  agentId?: string;
+  callId: string;
+  action: TelephonyPendingAction;
+}): { taskId: string; title: string } {
+  const taskId = uid();
+  const ts = now();
+  const validAgent =
+    params.agentId &&
+    db
+      .prepare("SELECT id FROM agents WHERE id = ? AND organization_id = ?")
+      .get(params.agentId, params.org)
+      ? params.agentId
+      : null;
+
+  const fullDesc = [
+    params.action.description,
+    params.action.scheduledFor ? `Scheduled / Follow-up Window: ${params.action.scheduledFor}` : "",
+    params.action.contactName ? `Contact: ${params.action.contactName}` : "",
+    `Source: ARTEX Telephony Call ${params.callId.slice(0, 8)}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  db.prepare(
+    "INSERT INTO tasks (id, organization_id, agent_id, title, description, status, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)"
+  ).run(taskId, params.org, validAgent, params.action.title.slice(0, 160), fullDesc, params.userId, ts, ts);
+
+  const row = db
+    .prepare("SELECT created_task_ids FROM telephony_calls WHERE id = ? AND organization_id = ?")
+    .get(params.callId, params.org) as { created_task_ids?: string } | undefined;
+  let existingIds: string[] = [];
+  if (row?.created_task_ids) {
+    try {
+      const parsed = JSON.parse(row.created_task_ids);
+      if (Array.isArray(parsed)) existingIds = parsed.map(String);
+    } catch {
+      existingIds = [];
+    }
+  }
+  existingIds.push(taskId);
+  db.prepare("UPDATE telephony_calls SET created_task_ids = ?, updated_at = ? WHERE id = ? AND organization_id = ?").run(
+    JSON.stringify(existingIds),
+    ts,
+    params.callId,
+    params.org
+  );
+
+  // Also log to native Business Hub communications if tenant org record exists
+  const bhOrg = db
+    .prepare("SELECT id FROM bh_organizations WHERE tenant_org_id = ? ORDER BY created_at ASC LIMIT 1")
+    .get(params.org) as { id: string } | undefined;
+  if (bhOrg) {
+    db.prepare(
+      `INSERT INTO bh_communications (id, tenant_org_id, organization_id, channel, direction, subject, body, status, provider, metadata, created_at)
+       VALUES (?, ?, ?, 'phone', 'outbound', ?, ?, 'logged', 'twilio', ?, ?)`
+    ).run(
+      uid(),
+      params.org,
+      bhOrg.id,
+      `Telephony Task: ${params.action.title.slice(0, 120)}`,
+      fullDesc,
+      JSON.stringify({ callId: params.callId, taskId, actionType: params.action.type }),
+      ts
+    );
+  }
+
+  return { taskId, title: params.action.title };
+}
+
+async function processTelephonyTurn(params: {
+  callId: string;
+  org: string;
+  userId: string;
+  utterance: string;
+  speaker?: "caller" | "operator";
+  aiProviderOverride?: "gemini" | "ollama";
+  aiModelOverride?: string;
+}): Promise<{
+  reply: string;
+  createdTask: { taskId: string; title: string } | null;
+  pendingAction: TelephonyPendingAction | null;
+  hangupRequested: boolean;
+}> {
+  const callRow = db
+    .prepare("SELECT * FROM telephony_calls WHERE id = ? AND organization_id = ?")
+    .get(params.callId, params.org) as Record<string, unknown> | undefined;
+  if (!callRow) {
+    throw Object.assign(new Error("Telephony call not found"), { statusCode: 404 });
+  }
+
+  const speaker = params.speaker === "operator" ? "operator" : "caller";
+  insertTelephonyTurn({
+    callId: params.callId,
+    org: params.org,
+    speaker,
+    content: params.utterance,
+  });
+
+  const orgRow = db
+    .prepare("SELECT name FROM organizations WHERE id = ?")
+    .get(params.org) as { name?: string } | undefined;
+  const agentRow = callRow.agent_id
+    ? (db
+        .prepare("SELECT id, name, role FROM agents WHERE id = ? AND organization_id = ?")
+        .get(String(callRow.agent_id), params.org) as
+        | { id: string; name: string; role: string }
+        | undefined)
+    : undefined;
+
+  const crm = loadCallerCrmContext(
+    db,
+    params.org,
+    callRow.direction === "inbound" ? String(callRow.from_number || "") : String(callRow.to_number || ""),
+    String(callRow.contact_id || "")
+  );
+
+  let currentPending: TelephonyPendingAction | null = null;
+  if (typeof callRow.pending_action_json === "string" && callRow.pending_action_json.trim()) {
+    try {
+      currentPending = JSON.parse(callRow.pending_action_json) as TelephonyPendingAction;
+    } catch {
+      currentPending = null;
+    }
+  }
+
+  const turns = db
+    .prepare(
+      "SELECT speaker, content FROM telephony_turns WHERE call_id = ? AND organization_id = ? ORDER BY created_at ASC LIMIT 30"
+    )
+    .all(params.callId, params.org) as Array<{ speaker: string; content: string }>;
+
+  const history = turns.slice(0, -1).map((t) => ({
+    role: t.speaker === "agent" ? "assistant" : "user",
+    content: `${t.speaker === "operator" ? "[OPERATOR REDIRECT]: " : ""}${t.content}`,
+  }));
+
+  const aiProvider: ProviderId =
+    params.aiProviderOverride === "ollama"
+      ? "ollama"
+      : callRow.ai_provider === "ollama"
+        ? "ollama"
+        : "gemini";
+  const aiModel =
+    (params.aiModelOverride && params.aiModelOverride.trim()) ||
+    String(callRow.ai_model || "") ||
+    (aiProvider === "ollama" ? OLLAMA_DEFAULT_MODEL : DEFAULT_MODELS.gemini);
+
+  const systemInstruction = buildTelephonySystemPrompt({
+    orgName: orgRow?.name || "ARTEX Workspace",
+    direction: callRow.direction === "inbound" ? "inbound" : "outbound",
+    agentName: agentRow?.name,
+    agentRolePrompt: agentRow?.role,
+    crm,
+    redirectNote: String(callRow.redirect_note || ""),
+    pendingAction: currentPending,
+  });
+
+  let rawResponse = "";
+  try {
+    rawResponse = await generate({
+      provider: aiProvider,
+      model: aiModel,
+      prompt:
+        speaker === "operator"
+          ? `Operator live redirect instruction: "${params.utterance}". Acknowledge smoothly in voice style and continue the conversation.`
+          : params.utterance,
+      history,
+      systemInstruction,
+      organizationId: params.org,
+    });
+  } catch (err) {
+    const errMsg = (err as Error).message || "AI provider unavailable";
+    rawResponse = `I heard your request clearly. Our ${aiProvider} voice engine encountered a temporary delay (${errMsg.slice(0, 90)}), so I have logged your note for follow-up.`;
+  }
+
+  const parsed = parseAgentSpokenOutput(rawResponse, params.utterance);
+  let createdTask: { taskId: string; title: string } | null = null;
+  let nextPending: TelephonyPendingAction | null = currentPending;
+  let actionTaken = "";
+
+  if (parsed.action) {
+    if (parsed.action.requiresConfirmation) {
+      nextPending = {
+        ...parsed.action,
+        contactName: crm.matchedContact?.name || String(callRow.contact_name || ""),
+      };
+      actionTaken = `Pending Confirmation: ${parsed.action.title}`;
+    } else {
+      const taskOwnerId = String(callRow.user_id || "") ||
+        String(
+          (
+            db
+              .prepare("SELECT id FROM users WHERE organization_id = ? ORDER BY created_at ASC LIMIT 1")
+              .get(params.org) as { id?: string } | undefined
+          )?.id || ""
+        );
+      if (taskOwnerId) {
+        createdTask = createTaskFromTelephonyAction({
+          org: params.org,
+          userId: taskOwnerId,
+          agentId: String(callRow.agent_id || ""),
+          callId: params.callId,
+          action: {
+            ...parsed.action,
+            contactName: crm.matchedContact?.name || String(callRow.contact_name || ""),
+          },
+        });
+        actionTaken = `Created Task: ${createdTask.title}`;
+      }
+    }
+  }
+
+  const ts = now();
+  db.prepare(
+    "UPDATE telephony_calls SET pending_action_json = ?, ai_provider = ?, ai_model = ?, updated_at = ? WHERE id = ? AND organization_id = ?"
+  ).run(
+    nextPending ? JSON.stringify(nextPending) : "",
+    aiProvider,
+    aiModel,
+    ts,
+    params.callId,
+    params.org
+  );
+
+  insertTelephonyTurn({
+    callId: params.callId,
+    org: params.org,
+    speaker: "agent",
+    content: parsed.spokenReply,
+    actionTaken,
+  });
+
+  return {
+    reply: parsed.spokenReply,
+    createdTask,
+    pendingAction: nextPending,
+    hangupRequested: parsed.hangupRequested,
+  };
+}
+
+async function finalizeTelephonyCall(callId: string, org: string): Promise<TelephonyCallRecord | null> {
+  const row = db
+    .prepare("SELECT * FROM telephony_calls WHERE id = ? AND organization_id = ?")
+    .get(callId, org) as Record<string, unknown> | undefined;
+  if (!row) return null;
+
+  const turns = db
+    .prepare("SELECT * FROM telephony_turns WHERE call_id = ? AND organization_id = ? ORDER BY created_at ASC")
+    .all(callId, org) as Array<Record<string, unknown>>;
+
+  const endedAt = now();
+  const startedMs = new Date(String(row.started_at || endedAt)).getTime();
+  const durationSeconds = Math.max(
+    Number(row.duration_seconds || 0),
+    Number.isFinite(startedMs) ? Math.max(1, Math.round((Date.now() - startedMs) / 1000)) : 0
+  );
+
+  const transcriptText = turns
+    .map((t) => `${String(t.speaker).toUpperCase()}: ${String(t.content)}${t.action_taken ? ` [${t.action_taken}]` : ""}`)
+    .join("\n");
+
+  const aiProvider: ProviderId = row.ai_provider === "ollama" ? "ollama" : "gemini";
+  let summary = "";
+  let briefingMarkdown = "";
+
+  if (turns.length > 0 && providerReady(aiProvider, org)) {
+    try {
+      const generated = await generate({
+        provider: aiProvider,
+        model: String(row.ai_model || "") || (aiProvider === "ollama" ? OLLAMA_DEFAULT_MODEL : DEFAULT_MODELS.gemini),
+        prompt: `Summarize this business phone call into a crisp 2-sentence Executive Summary and a short Markdown Business Briefing with Action Items and Next Steps.\n\nCall Direction: ${row.direction}\nContact: ${row.contact_name || row.to_number || row.from_number}\nDuration: ${durationSeconds}s\n\nTranscript:\n${transcriptText.slice(0, 12_000)}`,
+        systemInstruction: "You are an executive operations analyst writing a concise post-call briefing.",
+        organizationId: org,
+      });
+      briefingMarkdown = generated.trim();
+      summary = briefingMarkdown.split("\n").find((l) => l.trim() && !l.startsWith("#"))?.trim().slice(0, 320) || "";
+    } catch {
+      // Fall back cleanly to deterministic summary
+    }
+  }
+
+  if (!briefingMarkdown) {
+    const taskCount = (() => {
+      try {
+        return JSON.parse(String(row.created_task_ids || "[]")).length;
+      } catch {
+        return 0;
+      }
+    })();
+    summary = `Completed ${row.direction} call (${durationSeconds}s, ${turns.length} turns, ${taskCount} tasks created).`;
+    briefingMarkdown = [
+      `## Call Business Briefing`,
+      `- **Direction**: ${String(row.direction).toUpperCase()} (${String(row.mode)})`,
+      `- **Counterparty**: ${String(row.contact_name || row.to_number || row.from_number || "Caller")}`,
+      `- **Duration**: ${durationSeconds}s`,
+      `- **Tasks Created**: ${taskCount}`,
+      "",
+      "### Transcript Highlights",
+      turns.slice(-6).map((t) => `- **${String(t.speaker)}**: ${String(t.content)}`).join("\n") || "- No speech turns recorded.",
+    ].join("\n");
+  }
+
+  db.prepare(
+    "UPDATE telephony_calls SET status = 'ended', ended_at = ?, duration_seconds = ?, summary = ?, briefing_markdown = ?, updated_at = ? WHERE id = ? AND organization_id = ?"
+  ).run(endedAt, durationSeconds, summary, briefingMarkdown, endedAt, callId, org);
+
+  const bhOrg = db
+    .prepare("SELECT id FROM bh_organizations WHERE tenant_org_id = ? ORDER BY created_at ASC LIMIT 1")
+    .get(org) as { id: string } | undefined;
+  if (bhOrg) {
+    db.prepare(
+      `INSERT INTO bh_communications (id, tenant_org_id, organization_id, channel, direction, subject, body, status, provider, metadata, created_at)
+       VALUES (?, ?, ?, 'phone', ?, ?, ?, 'logged', ?, ?, ?)`
+    ).run(
+      uid(),
+      org,
+      bhOrg.id,
+      String(row.direction || "outbound"),
+      `Call Summary (${String(row.contact_name || row.to_number || row.from_number || "Voice Call")})`,
+      briefingMarkdown.slice(0, 4000),
+      String(row.provider || "twilio"),
+      JSON.stringify({ callId, durationSeconds }),
+      endedAt
+    );
+  }
+
+  return getHydratedTelephonyCall(callId, org);
+}
+
+// Public Twilio Voice Webhooks (verified via X-Twilio-Signature HMAC-SHA1)
+const twilioFormParser = express.urlencoded({ extended: false });
+
+function verifyTwilioWebhookMiddleware(req: Request, res: Response): { org: string; callRow?: Record<string, unknown> } | null {
+  const resolved = resolveTwilioWebhookOrg(req);
+  if (!resolved.org) {
+    res.status(403).type("text/plain").send("Unable to resolve organization for Twilio webhook.");
+    return null;
+  }
+  const secrets = resolveProviderSecrets(getProviderSettingsRow(resolved.org));
+  if (!secrets.twilioAuthToken) {
+    res.status(403).type("text/plain").send("Twilio Auth Token not configured for signature verification.");
+    return null;
+  }
+
+  const host = String(req.header("x-forwarded-host") || req.get("host") || "").trim();
+  const rawProto = String(req.header("x-forwarded-proto") || req.protocol || "https")
+    .split(",")[0]
+    .trim();
+  const configuredBase = getWebhookPublicBaseUrl(req);
+  const candidates = [
+    configuredBase ? `${configuredBase}${req.originalUrl}` : "",
+    host ? `${rawProto}://${host}${req.originalUrl}` : "",
+    host ? `https://${host}${req.originalUrl}` : "",
+    host ? `http://${host}${req.originalUrl}` : "",
+  ].filter(Boolean);
+
+  const valid = verifyTwilioRequestSignature({
+    authToken: secrets.twilioAuthToken,
+    signatureHeader: req.header("x-twilio-signature"),
+    candidateUrls: candidates,
+    bodyParams: (req.body || {}) as Record<string, unknown>,
+  });
+
+  if (!valid) {
+    res.status(403).type("text/plain").send("Invalid Twilio webhook signature.");
+    return null;
+  }
+  return resolved;
+}
+
+app.post(
+  "/api/v1/telephony/twilio/voice",
+  twilioFormParser,
+  asyncRoute(async (req, res) => {
+    const ctx = verifyTwilioWebhookMiddleware(req, res);
+    if (!ctx) return;
+
+    const baseUrl = getWebhookPublicBaseUrl(req);
+    const ts = now();
+    let callId = ctx.callRow ? String(ctx.callRow.id) : "";
+
+    if (!callId) {
+      callId = uid();
+      const fromNum = String(req.body?.From || "");
+      const toNum = String(req.body?.To || "");
+      const callSid = String(req.body?.CallSid || "");
+      const crm = loadCallerCrmContext(db, ctx.org, fromNum);
+      db.prepare(
+        `INSERT INTO telephony_calls (
+           id, organization_id, provider, direction, mode, external_call_sid,
+           from_number, to_number, contact_id, contact_name, ai_provider, ai_model,
+           status, started_at, updated_at
+         ) VALUES (?, ?, 'twilio', 'inbound', 'twilio_live', ?, ?, ?, ?, ?, 'gemini', ?, 'active', ?, ?)`
+      ).run(
+        callId,
+        ctx.org,
+        callSid,
+        fromNum,
+        toNum,
+        crm.matchedContact?.id || "",
+        crm.matchedContact?.name || "Inbound Caller",
+        DEFAULT_MODELS.gemini,
+        ts,
+        ts
+      );
+    } else {
+      db.prepare(
+        "UPDATE telephony_calls SET status = 'active', external_call_sid = COALESCE(NULLIF(?, ''), external_call_sid), updated_at = ? WHERE id = ?"
+      ).run(String(req.body?.CallSid || ""), ts, callId);
+    }
+
+    const orgRow = db.prepare("SELECT name FROM organizations WHERE id = ?").get(ctx.org) as
+      | { name?: string }
+      | undefined;
+    const greeting =
+      ctx.callRow && ctx.callRow.direction === "outbound"
+        ? `Hello, this is the ARTEX AI executive assistant calling from ${orgRow?.name || "ARTEX Workspace"}. How can I assist you today?`
+        : `Hello, thank you for calling ${orgRow?.name || "ARTEX Workspace"}. I am your AI voice specialist. How may I help you today?`;
+
+    insertTelephonyTurn({ callId, org: ctx.org, speaker: "agent", content: greeting });
+
+    const gatherAction = baseUrl
+      ? `${baseUrl}/api/v1/telephony/twilio/gather?callId=${encodeURIComponent(callId)}`
+      : `/api/v1/telephony/twilio/gather?callId=${encodeURIComponent(callId)}`;
+
+    res.type("text/xml").send(buildTwimlGatherResponse({ sayText: greeting, actionUrl: gatherAction }));
+  })
+);
+
+app.post(
+  "/api/v1/telephony/twilio/gather",
+  twilioFormParser,
+  asyncRoute(async (req, res) => {
+    const ctx = verifyTwilioWebhookMiddleware(req, res);
+    if (!ctx || !ctx.callRow) {
+      if (!res.headersSent) {
+        res.status(404).type("text/xml").send(buildTwimlGatherResponse({ sayText: "Call session not found.", hangup: true }));
+      }
+      return;
+    }
+
+    const callId = String(ctx.callRow.id);
+    const speechResult = String(req.body?.SpeechResult || req.body?.Digits || "").trim();
+    if (!speechResult) {
+      const baseUrl = getWebhookPublicBaseUrl(req);
+      const gatherAction = baseUrl
+        ? `${baseUrl}/api/v1/telephony/twilio/gather?callId=${encodeURIComponent(callId)}`
+        : `/api/v1/telephony/twilio/gather?callId=${encodeURIComponent(callId)}`;
+      res.type("text/xml").send(
+        buildTwimlGatherResponse({
+          sayText: "I did not hear anything. Please tell me how I can help you.",
+          actionUrl: gatherAction,
+        })
+      );
+      return;
+    }
+
+    const turnOut = await processTelephonyTurn({
+      callId,
+      org: ctx.org,
+      userId: String(ctx.callRow.user_id || ""),
+      utterance: speechResult,
+      speaker: "caller",
+    });
+
+    if (turnOut.hangupRequested) {
+      await finalizeTelephonyCall(callId, ctx.org);
+      res.type("text/xml").send(buildTwimlGatherResponse({ sayText: turnOut.reply, hangup: true }));
+      return;
+    }
+
+    const baseUrl = getWebhookPublicBaseUrl(req);
+    const gatherAction = baseUrl
+      ? `${baseUrl}/api/v1/telephony/twilio/gather?callId=${encodeURIComponent(callId)}`
+      : `/api/v1/telephony/twilio/gather?callId=${encodeURIComponent(callId)}`;
+
+    res.type("text/xml").send(buildTwimlGatherResponse({ sayText: turnOut.reply, actionUrl: gatherAction }));
+  })
+);
+
+app.post(
+  "/api/v1/telephony/twilio/status",
+  twilioFormParser,
+  asyncRoute(async (req, res) => {
+    const ctx = verifyTwilioWebhookMiddleware(req, res);
+    if (!ctx) return;
+
+    if (ctx.callRow) {
+      const callId = String(ctx.callRow.id);
+      const twilioStatus = String(req.body?.CallStatus || "").toLowerCase();
+      const durationSec = Number(req.body?.CallDuration || 0);
+      if (["completed", "busy", "failed", "no-answer", "canceled"].includes(twilioStatus)) {
+        if (Number.isFinite(durationSec) && durationSec > 0) {
+          db.prepare("UPDATE telephony_calls SET duration_seconds = ? WHERE id = ?").run(
+            Math.round(durationSec),
+            callId
+          );
+        }
+        await finalizeTelephonyCall(callId, ctx.org);
+      } else if (twilioStatus) {
+        db.prepare("UPDATE telephony_calls SET status = ?, updated_at = ? WHERE id = ?").run(
+          twilioStatus === "ringing" ? "ringing" : "active",
+          now(),
+          callId
+        );
+      }
+    }
+    res.status(204).end();
+  })
+);
+
+// Authenticated ARTEX Telephony Agent Routes
+app.get("/api/v1/telephony/overview", auth, (req: AuthedRequest, res) => {
+  const org = orgId(req);
+  const secrets = resolveProviderSecrets(getProviderSettingsRow(org));
+  const twilioAdapter = new TwilioTelephonyAdapter({
+    accountSid: secrets.twilioAccountSid,
+    authToken: secrets.twilioAuthToken,
+    fromNumber: secrets.twilioFromNumber,
+  });
+  const ghlRow = db
+    .prepare("SELECT pit_token, oauth_access_token, last_test_status FROM ghl_integrations WHERE organization_id = ?")
+    .get(org) as { pit_token?: string; oauth_access_token?: string; last_test_status?: string } | undefined;
+  const ghlVoice = new GhlVoiceAdapter(
+    Boolean(ghlRow && (ghlRow.pit_token || ghlRow.oauth_access_token || ghlRow.last_test_status === "connected"))
+  );
+
+  const calls = db
+    .prepare("SELECT * FROM telephony_calls WHERE organization_id = ? ORDER BY started_at DESC LIMIT 40")
+    .all(org) as Array<Record<string, unknown>>;
+  const turnsStmt = db.prepare(
+    "SELECT * FROM telephony_turns WHERE call_id = ? AND organization_id = ? ORDER BY created_at ASC"
+  );
+
+  const hydratedCalls = calls.map((c) =>
+    formatCallRow(c, turnsStmt.all(String(c.id), org) as Array<Record<string, unknown>>)
+  );
+
+  const recentTasks = db
+    .prepare(
+      "SELECT id, title, description, status, created_at FROM tasks WHERE organization_id = ? ORDER BY created_at DESC LIMIT 20"
+    )
+    .all(org) as Array<Record<string, unknown>>;
+
+  const agents = db
+    .prepare("SELECT id, name, role, provider AS default_provider, model AS default_model FROM agents WHERE organization_id = ? ORDER BY name ASC")
+    .all(org) as Array<Record<string, unknown>>;
+
+  const contacts = db
+    .prepare(
+      "SELECT id, first_name, last_name, email, phone, title, status AS lead_status FROM bh_contacts WHERE tenant_org_id = ? ORDER BY updated_at DESC LIMIT 40"
+    )
+    .all(org) as Array<Record<string, unknown>>;
+
+  const baseUrl = getWebhookPublicBaseUrl(req);
+  const orgOllama = getOrgOllamaConfig(org);
+
+  res.json({
+    providers: [
+      {
+        id: "twilio",
+        name: "Twilio Programmable Voice",
+        configured: twilioAdapter.isConfigured(),
+        requiresPaidAccount: false,
+        fromNumber: secrets.twilioFromNumber,
+        supportsInbound: true,
+        supportsOutbound: true,
+        supportsBargeIn: true,
+        supportsTermination: true,
+        viaEnv: !getProviderSettingsRow(org)?.twilio_account_sid && Boolean(process.env.TWILIO_ACCOUNT_SID),
+      },
+      ghlVoice.getCapabilities(),
+    ],
+    aiProviders: {
+      defaultProvider: "gemini",
+      geminiConfigured: providerReady("gemini", org),
+      geminiModel: DEFAULT_MODELS.gemini,
+      ollamaConfigured: providerReady("ollama", org),
+      ollamaModel: orgOllama?.model || OLLAMA_DEFAULT_MODEL,
+    },
+    webhooks: {
+      voiceUrl: baseUrl ? `${baseUrl}/api/v1/telephony/twilio/voice?orgId=${encodeURIComponent(org)}` : "",
+      statusUrl: baseUrl ? `${baseUrl}/api/v1/telephony/twilio/status?orgId=${encodeURIComponent(org)}` : "",
+    },
+    calls: hydratedCalls,
+    tasks: recentTasks.map((t) => ({
+      id: String(t.id),
+      title: String(t.title),
+      description: String(t.description),
+      status: String(t.status),
+      createdAt: String(t.created_at),
+    })),
+    agents: agents.map((a) => ({
+      id: String(a.id),
+      name: String(a.name),
+      role: String(a.role || ""),
+      defaultProvider: String(a.default_provider || "gemini"),
+      defaultModel: String(a.default_model || ""),
+    })),
+    contacts: contacts.map((c) => ({
+      id: String(c.id),
+      name: `${String(c.first_name || "")} ${String(c.last_name || "")}`.trim() || "Unnamed Contact",
+      email: String(c.email || ""),
+      phone: String(c.phone || ""),
+      title: String(c.title || ""),
+      leadStatus: String(c.lead_status || ""),
+    })),
+  });
+});
+
+app.get("/api/v1/telephony/calls/:id", auth, (req: AuthedRequest, res) => {
+  const call = getHydratedTelephonyCall(req.params.id, orgId(req));
+  if (!call) {
+    res.status(404).json({ error: "Call not found" });
+    return;
+  }
+  res.json({ call });
+});
+
+app.post(
+  "/api/v1/telephony/calls/outbound",
+  auth,
+  asyncRoute(async (req, res) => {
+    const data = z
+      .object({
+        toNumber: z.string().max(40).optional().default(""),
+        callMe: z.boolean().optional().default(false),
+        contactId: z.string().max(120).optional().default(""),
+        contactName: z.string().max(180).optional().default(""),
+        agentId: z.string().max(120).optional().default(""),
+        aiProvider: z.enum(["gemini", "ollama"]).optional().default("gemini"),
+        aiModel: z.string().max(120).optional().default(""),
+        mode: z.enum(["auto", "twilio_live", "interactive_session"]).optional().default("auto"),
+        openingGoal: z.string().max(800).optional().default(""),
+      })
+      .parse(req.body || {});
+
+    const org = orgId(req);
+    const secrets = resolveProviderSecrets(getProviderSettingsRow(org));
+    const twilio = new TwilioTelephonyAdapter({
+      accountSid: secrets.twilioAccountSid,
+      authToken: secrets.twilioAuthToken,
+      fromNumber: secrets.twilioFromNumber,
+    });
+
+    const crm = loadCallerCrmContext(db, org, data.toNumber, data.contactId);
+    const resolvedContactId = crm.matchedContact?.id || data.contactId;
+    const resolvedContactName =
+      data.contactName.trim() || crm.matchedContact?.name || (data.callMe ? "My Phone" : "Client Contact");
+    const targetNumber = data.toNumber.trim() || crm.matchedContact?.phone || "";
+
+    const useTwilioLive =
+      data.mode === "twilio_live" || (data.mode === "auto" && twilio.isConfigured() && isValidE164Phone(targetNumber));
+
+    if (data.mode === "twilio_live" && !twilio.isConfigured()) {
+      res.status(400).json({
+        error: "Twilio Account SID, Auth Token, and From Number must be configured in Comms & Scheduler or server secrets for live PSTN dialing.",
+      });
+      return;
+    }
+    if (useTwilioLive && !isValidE164Phone(targetNumber)) {
+      res.status(400).json({
+        error: "A valid E.164 recipient phone number (e.g. +15551234567) is required for live Twilio calls.",
+      });
+      return;
+    }
+
+    const orgCfg = getOrgOllamaConfig(org);
+    const aiModel =
+      data.aiModel.trim() ||
+      (data.aiProvider === "ollama" ? orgCfg?.model || OLLAMA_DEFAULT_MODEL : DEFAULT_MODELS.gemini);
+
+    const callId = uid();
+    const ts = now();
+    let externalCallSid = "";
+    let callStatus: TelephonyCallRecord["status"] = "active";
+    let mode: TelephonyCallRecord["mode"] = "interactive_session";
+
+    const orgRow = db.prepare("SELECT name FROM organizations WHERE id = ?").get(org) as
+      | { name?: string }
+      | undefined;
+
+    if (useTwilioLive) {
+      const baseUrl = getWebhookPublicBaseUrl(req);
+      const voiceWebhookUrl = baseUrl
+        ? `${baseUrl}/api/v1/telephony/twilio/voice?callId=${encodeURIComponent(callId)}`
+        : undefined;
+      const statusCallbackUrl = baseUrl
+        ? `${baseUrl}/api/v1/telephony/twilio/status?callId=${encodeURIComponent(callId)}`
+        : undefined;
+      const fallbackGreeting = data.openingGoal.trim()
+        ? `Hello ${resolvedContactName}. Calling from ${orgRow?.name || "ARTEX AI"} regarding ${data.openingGoal.trim()}.`
+        : `Hello ${resolvedContactName}. This is the ARTEX AI executive assistant calling from ${orgRow?.name || "ARTEX Workspace"}.`;
+
+      const twilioRes = await twilio.initiateOutboundCall({
+        toNumber: targetNumber,
+        voiceWebhookUrl,
+        statusCallbackUrl,
+        fallbackTwiml: buildTwimlGatherResponse({
+          sayText: fallbackGreeting,
+          actionUrl: voiceWebhookUrl,
+          hangup: !voiceWebhookUrl,
+        }),
+      });
+      externalCallSid = twilioRes.sid;
+      callStatus = twilioRes.status === "ringing" ? "ringing" : "active";
+      mode = "twilio_live";
+    }
+
+    db.prepare(
+      `INSERT INTO telephony_calls (
+         id, organization_id, user_id, provider, direction, mode, external_call_sid,
+         from_number, to_number, contact_id, contact_name, agent_id, ai_provider, ai_model,
+         status, started_at, updated_at
+       ) VALUES (?, ?, ?, 'twilio', 'outbound', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      callId,
+      org,
+      req.user!.id,
+      mode,
+      externalCallSid,
+      secrets.twilioFromNumber || "+10000000000",
+      targetNumber || "interactive-voice-session",
+      resolvedContactId,
+      resolvedContactName,
+      data.agentId,
+      data.aiProvider,
+      aiModel,
+      callStatus,
+      ts,
+      ts
+    );
+
+    if (mode === "interactive_session") {
+      let openingLine = "";
+      try {
+        const systemInstruction = buildTelephonySystemPrompt({
+          orgName: orgRow?.name || "ARTEX Workspace",
+          direction: "outbound",
+          crm,
+        });
+        openingLine = await generate({
+          provider: data.aiProvider,
+          model: aiModel,
+          prompt: data.openingGoal.trim()
+            ? `Start an outbound call with ${resolvedContactName} regarding: ${data.openingGoal.trim()}. Greet them naturally in 1-2 short spoken sentences.`
+            : `Start an outbound executive call with ${resolvedContactName}. Greet them warmly in 1-2 short spoken sentences and offer assistance.`,
+          systemInstruction,
+          organizationId: org,
+        });
+      } catch {
+        openingLine = `Hello ${resolvedContactName}, this is the ARTEX AI executive assistant from ${orgRow?.name || "your workspace"}. ${data.openingGoal ? `I am reaching out regarding ${data.openingGoal}.` : "How can I assist you today?"}`;
+      }
+      const parsed = parseAgentSpokenOutput(openingLine, "");
+      insertTelephonyTurn({
+        callId,
+        org,
+        speaker: "agent",
+        content: parsed.spokenReply,
+      });
+    } else {
+      insertTelephonyTurn({
+        callId,
+        org,
+        speaker: "system",
+        content: `Twilio live outbound call initiated to ${targetNumber} (SID: ${externalCallSid}).`,
+      });
+    }
+
+    audit(org, req.user!.id, "telephony.outbound_started", {
+      callId,
+      mode,
+      aiProvider: data.aiProvider,
+    });
+
+    res.status(201).json({
+      call: getHydratedTelephonyCall(callId, org),
+      crm,
+    });
+  })
+);
+
+app.post(
+  "/api/v1/telephony/calls/inbound-simulate",
+  auth,
+  asyncRoute(async (req, res) => {
+    const data = z
+      .object({
+        fromNumber: z.string().max(40).optional().default("+15550194420"),
+        callerName: z.string().max(180).optional().default(""),
+        contactId: z.string().max(120).optional().default(""),
+        agentId: z.string().max(120).optional().default(""),
+        aiProvider: z.enum(["gemini", "ollama"]).optional().default("gemini"),
+        aiModel: z.string().max(120).optional().default(""),
+        firstUtterance: z.string().max(1500).optional().default(""),
+      })
+      .parse(req.body || {});
+
+    const org = orgId(req);
+    const secrets = resolveProviderSecrets(getProviderSettingsRow(org));
+    const crm = loadCallerCrmContext(db, org, data.fromNumber, data.contactId);
+    const resolvedName = data.callerName.trim() || crm.matchedContact?.name || "Inbound Caller";
+    const orgCfg = getOrgOllamaConfig(org);
+    const aiModel =
+      data.aiModel.trim() ||
+      (data.aiProvider === "ollama" ? orgCfg?.model || OLLAMA_DEFAULT_MODEL : DEFAULT_MODELS.gemini);
+
+    const callId = uid();
+    const ts = now();
+    db.prepare(
+      `INSERT INTO telephony_calls (
+         id, organization_id, user_id, provider, direction, mode, external_call_sid,
+         from_number, to_number, contact_id, contact_name, agent_id, ai_provider, ai_model,
+         status, started_at, updated_at
+       ) VALUES (?, ?, ?, 'twilio', 'inbound', 'interactive_session', '', ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`
+    ).run(
+      callId,
+      org,
+      req.user!.id,
+      data.fromNumber.trim() || "+15550194420",
+      secrets.twilioFromNumber || "+10000000000",
+      crm.matchedContact?.id || data.contactId,
+      resolvedName,
+      data.agentId,
+      data.aiProvider,
+      aiModel,
+      ts,
+      ts
+    );
+
+    const orgRow = db.prepare("SELECT name FROM organizations WHERE id = ?").get(org) as
+      | { name?: string }
+      | undefined;
+    insertTelephonyTurn({
+      callId,
+      org,
+      speaker: "agent",
+      content: `Hello ${resolvedName}, thank you for calling ${orgRow?.name || "ARTEX Workspace"}. How can I help you today?`,
+    });
+
+    let turnResult: Awaited<ReturnType<typeof processTelephonyTurn>> | null = null;
+    if (data.firstUtterance.trim()) {
+      turnResult = await processTelephonyTurn({
+        callId,
+        org,
+        userId: req.user!.id,
+        utterance: data.firstUtterance.trim(),
+        speaker: "caller",
+        aiProviderOverride: data.aiProvider,
+        aiModelOverride: aiModel,
+      });
+    }
+
+    audit(org, req.user!.id, "telephony.inbound_answered", {
+      callId,
+      aiProvider: data.aiProvider,
+    });
+
+    res.status(201).json({
+      call: getHydratedTelephonyCall(callId, org),
+      crm,
+      turnResult,
+    });
+  })
+);
+
+app.post(
+  "/api/v1/telephony/calls/:id/turn",
+  auth,
+  asyncRoute(async (req, res) => {
+    const data = z
+      .object({
+        message: z.string().min(1).max(3000),
+        speaker: z.enum(["caller", "operator"]).optional().default("caller"),
+        aiProvider: z.enum(["gemini", "ollama"]).optional(),
+        aiModel: z.string().max(120).optional(),
+      })
+      .parse(req.body);
+
+    const org = orgId(req);
+    const existing = getHydratedTelephonyCall(req.params.id, org);
+    if (!existing) {
+      res.status(404).json({ error: "Call not found" });
+      return;
+    }
+    if (existing.status === "ended") {
+      res.status(400).json({ error: "Call has already ended. Start a new call to continue." });
+      return;
+    }
+
+    const result = await processTelephonyTurn({
+      callId: existing.id,
+      org,
+      userId: req.user!.id,
+      utterance: data.message.trim(),
+      speaker: data.speaker,
+      aiProviderOverride: data.aiProvider,
+      aiModelOverride: data.aiModel,
+    });
+
+    const updatedCall = result.hangupRequested
+      ? await finalizeTelephonyCall(existing.id, org)
+      : getHydratedTelephonyCall(existing.id, org);
+
+    res.json({
+      ...result,
+      call: updatedCall,
+    });
+  })
+);
+
+app.post(
+  "/api/v1/telephony/calls/:id/redirect",
+  auth,
+  asyncRoute(async (req, res) => {
+    const data = z
+      .object({
+        instruction: z.string().min(1).max(1200),
+        speakNow: z.boolean().optional().default(true),
+      })
+      .parse(req.body);
+
+    const org = orgId(req);
+    const existing = getHydratedTelephonyCall(req.params.id, org);
+    if (!existing) {
+      res.status(404).json({ error: "Call not found" });
+      return;
+    }
+    if (existing.status === "ended") {
+      res.status(400).json({ error: "Cannot redirect an ended call." });
+      return;
+    }
+
+    db.prepare(
+      "UPDATE telephony_calls SET redirect_note = ?, pending_action_json = '', updated_at = ? WHERE id = ? AND organization_id = ?"
+    ).run(data.instruction.trim(), now(), existing.id, org);
+
+    let result: Awaited<ReturnType<typeof processTelephonyTurn>> | null = null;
+    if (data.speakNow) {
+      result = await processTelephonyTurn({
+        callId: existing.id,
+        org,
+        userId: req.user!.id,
+        utterance: data.instruction.trim(),
+        speaker: "operator",
+      });
+    } else {
+      insertTelephonyTurn({
+        callId: existing.id,
+        org,
+        speaker: "operator",
+        content: `Redirect saved: ${data.instruction.trim()}`,
+      });
+    }
+
+    audit(org, req.user!.id, "telephony.call_redirected", { callId: existing.id });
+    res.json({
+      redirected: true,
+      result,
+      call: getHydratedTelephonyCall(existing.id, org),
+    });
+  })
+);
+
+app.patch("/api/v1/telephony/calls/:id/mute", auth, (req: AuthedRequest, res) => {
+  const data = z.object({ muted: z.boolean() }).parse(req.body);
+  const org = orgId(req);
+  const existing = db
+    .prepare("SELECT id, status FROM telephony_calls WHERE id = ? AND organization_id = ?")
+    .get(req.params.id, org) as { id: string; status: string } | undefined;
+  if (!existing) {
+    res.status(404).json({ error: "Call not found" });
+    return;
+  }
+  const nextStatus = existing.status === "ended" ? "ended" : data.muted ? "muted" : "active";
+  db.prepare(
+    "UPDATE telephony_calls SET muted = ?, status = ?, updated_at = ? WHERE id = ? AND organization_id = ?"
+  ).run(data.muted ? 1 : 0, nextStatus, now(), existing.id, org);
+  res.json({ call: getHydratedTelephonyCall(existing.id, org) });
+});
+
+app.post("/api/v1/telephony/calls/:id/confirm-action", auth, (req: AuthedRequest, res) => {
+  const data = z.object({ decision: z.enum(["confirm", "cancel"]) }).parse(req.body);
+  const org = orgId(req);
+  const existing = getHydratedTelephonyCall(req.params.id, org);
+  if (!existing) {
+    res.status(404).json({ error: "Call not found" });
+    return;
+  }
+  if (!existing.pendingAction) {
+    res.status(400).json({ error: "No action is currently awaiting confirmation on this call." });
+    return;
+  }
+
+  let createdTask: { taskId: string; title: string } | null = null;
+  if (data.decision === "confirm") {
+    createdTask = createTaskFromTelephonyAction({
+      org,
+      userId: req.user!.id,
+      agentId: existing.agentId,
+      callId: existing.id,
+      action: existing.pendingAction,
+    });
+    insertTelephonyTurn({
+      callId: existing.id,
+      org,
+      speaker: "system",
+      content: `Authorized operator confirmed action: ${existing.pendingAction.title}`,
+      actionTaken: `Confirmed Task: ${createdTask.title}`,
+    });
+  } else {
+    insertTelephonyTurn({
+      callId: existing.id,
+      org,
+      speaker: "system",
+      content: `Operator declined pending action: ${existing.pendingAction.title}`,
+    });
+  }
+
+  db.prepare("UPDATE telephony_calls SET pending_action_json = '', updated_at = ? WHERE id = ? AND organization_id = ?").run(
+    now(),
+    existing.id,
+    org
+  );
+
+  res.json({
+    decision: data.decision,
+    createdTask,
+    call: getHydratedTelephonyCall(existing.id, org),
+  });
+});
+
+app.post(
+  "/api/v1/telephony/calls/:id/end",
+  auth,
+  asyncRoute(async (req, res) => {
+    const org = orgId(req);
+    const existing = getHydratedTelephonyCall(req.params.id, org);
+    if (!existing) {
+      res.status(404).json({ error: "Call not found" });
+      return;
+    }
+
+    if (existing.mode === "twilio_live" && existing.externalCallSid) {
+      const secrets = resolveProviderSecrets(getProviderSettingsRow(org));
+      if (secrets.twilioAccountSid && secrets.twilioAuthToken) {
+        const twilio = new TwilioTelephonyAdapter({
+          accountSid: secrets.twilioAccountSid,
+          authToken: secrets.twilioAuthToken,
+          fromNumber: secrets.twilioFromNumber,
+        });
+        await twilio.terminateCall(existing.externalCallSid).catch(() => null);
+      }
+    }
+
+    const finalized = await finalizeTelephonyCall(existing.id, org);
+    audit(org, req.user!.id, "telephony.call_ended", {
+      callId: existing.id,
+      durationSeconds: finalized?.durationSeconds || 0,
+    });
+    res.json({ call: finalized });
+  })
+);
+
+app.delete("/api/v1/telephony/calls/:id", auth, (req: AuthedRequest, res) => {
+  const org = orgId(req);
+  const info = db
+    .prepare("DELETE FROM telephony_calls WHERE id = ? AND organization_id = ?")
+    .run(req.params.id, org);
+  if (info.changes === 0) {
+    res.status(404).json({ error: "Call not found" });
+    return;
+  }
+  res.json({ deleted: true });
+});
+
 // Scheduled Background Operations
 app.get("/api/v1/business/scheduler/jobs", auth, (req: AuthedRequest, res) => {
   const rows = db
@@ -7369,6 +9349,260 @@ app.post("/api/v1/business/investor-deck", auth, (req: AuthedRequest, res) => {
   });
 });
 
+const businessHubRouter = createBusinessHubRouter(db, {
+  encryptionKey: vaultEncryptionKey,
+  actor: (req) => (req as AuthedRequest).user?.email || (req as AuthedRequest).user?.id || "local-user",
+  getTenantOrgId: (req) => orgId(req as AuthedRequest),
+  schedulerIntervalMs: 30_000,
+});
+
+app.get("/api/v1/workspace/counts", auth, (req: AuthedRequest, res) => {
+  const org = orgId(req);
+  const userId = req.user!.id;
+  const ent = resolveOrgEntitlements(org);
+
+  const workCount = safeCount("SELECT COUNT(*) AS count FROM pipeline_runs WHERE organization_id = ?", org);
+  const chatCount = safeCount(
+    "SELECT COUNT(*) AS count FROM conversations WHERE organization_id = ? AND user_id = ?",
+    org,
+    userId
+  );
+  const agentsCount = safeCount(
+    "SELECT COUNT(*) AS count FROM agents WHERE organization_id = ? AND enabled = 1",
+    org
+  );
+  const tasksCount = safeCount(
+    "SELECT COUNT(*) AS count FROM tasks WHERE organization_id = ? AND status != 'completed'",
+    org
+  );
+  const councilRuns = safeCount(
+    "SELECT COUNT(*) AS count FROM audit_events WHERE organization_id = ? AND action = 'council.completed'",
+    org
+  );
+  const memoryCount = safeCount("SELECT COUNT(*) AS count FROM memories WHERE organization_id = ?", org);
+  const workflowsCount = safeCount(
+    "SELECT COUNT(*) AS count FROM workflows WHERE organization_id = ?",
+    org
+  );
+  const businessOpsCount =
+    safeCount("SELECT COUNT(*) AS count FROM business_engagements WHERE organization_id = ?", org) +
+    safeCount("SELECT COUNT(*) AS count FROM business_invoices WHERE organization_id = ?", org) +
+    safeCount("SELECT COUNT(*) AS count FROM business_subscriptions WHERE organization_id = ?", org) +
+    safeCount("SELECT COUNT(*) AS count FROM bh_contacts WHERE tenant_org_id = ?", org) +
+    safeCount("SELECT COUNT(*) AS count FROM bh_deals WHERE tenant_org_id = ?", org) +
+    safeCount("SELECT COUNT(*) AS count FROM bh_invoices WHERE tenant_org_id = ?", org);
+  const adminCount =
+    safeCount("SELECT COUNT(*) AS count FROM users WHERE organization_id = ?", org) +
+    safeCount("SELECT COUNT(*) AS count FROM api_keys WHERE organization_id = ? AND revoked_at IS NULL", org);
+
+  const payload: WorkspaceCountsSnapshot = {
+    work: workCount,
+    chat: chatCount,
+    agents: agentsCount,
+    tasks: tasksCount,
+    council: councilRuns > 0 ? councilRuns : agentsCount,
+    memory: memoryCount,
+    workflows: workflowsCount,
+    business: businessOpsCount,
+    pricing: ent.unlockedPluginCount,
+    admin: adminCount,
+    spectacle: 6,
+    unlockedPluginCount: ent.unlockedPluginCount,
+    totalPluginCount: ent.totalPluginCount,
+    paidRevenueTotal: ent.paidRevenueTotal,
+    plan: ent.plan,
+    activePlanPriceLabel: ent.activePlanPriceLabel,
+    unlockedFeatures: ent.unlockedFeatures,
+    unlockedPlugins: ent.unlockedPlugins,
+  };
+  res.json(payload);
+});
+
+app.get("/api/v1/entitlements", auth, (req: AuthedRequest, res) => {
+  const org = orgId(req);
+  const summary = resolveOrgEntitlements(org);
+  res.json({
+    ...summary,
+    catalog: {
+      plans: PLAN_PRICING_SKUS,
+      bundles: SECURE_STACK_BUNDLES,
+      features: STANDALONE_FEATURE_SKUS,
+      addons: SLA_ADDON_SKUS,
+      plugins: SECURE_STACK_PLUGINS,
+    },
+  });
+});
+
+app.post(
+  "/api/v1/paywall/checkout",
+  auth,
+  asyncRoute(async (req, res) => {
+    const body = z
+      .object({
+        items: z
+          .array(
+            z.object({
+              type: z.enum(["plan", "bundle", "plugin", "feature", "addon"]),
+              id: z.string().min(1).max(120),
+            })
+          )
+          .min(1)
+          .max(60),
+        clientName: z.string().max(180).optional().default(""),
+        clientEmail: z.string().email().max(254).or(z.literal("")).optional().default(""),
+        confirmNativePayment: z.boolean().optional().default(true),
+      })
+      .parse(req.body);
+
+    const lines = resolveAuthoritativeCheckoutLines(body.items as PaywallCheckoutItemInput[]);
+    if (lines.length === 0) {
+      res.status(400).json({ error: "No valid purchasable SKUs found in checkout request." });
+      return;
+    }
+
+    const totalAmount = Number(lines.reduce((sum, l) => sum + l.amount, 0).toFixed(2));
+    const org = orgId(req);
+    const orgRow = db
+      .prepare("SELECT id, name, plan FROM organizations WHERE id = ?")
+      .get(org) as { id: string; name: string; plan: string } | undefined;
+
+    const invoiceId = uid();
+    const ts = now();
+    const clientName = body.clientName.trim() || orgRow?.name || "ARTEX Workspace";
+    const clientEmail = body.clientEmail.trim() || req.user?.email || "";
+    const title =
+      lines.length <= 2
+        ? lines.map((l) => l.label).join(" + ")
+        : `${lines[0].label} + ${lines.length - 1} more items`;
+    const metaJson = JSON.stringify({
+      items: lines.map((l) => ({ type: l.type, id: l.id })),
+    });
+
+    const secrets = resolveProviderSecrets(getProviderSettingsRow(org));
+    const stripeClient =
+      stripe ||
+      (secrets.stripeSecretKey ? new Stripe(secrets.stripeSecretKey) : null);
+
+    if (stripeClient && !body.confirmNativePayment) {
+      const baseUrl = resolveBaseAppUrl(req);
+      const session = await stripeClient.checkout.sessions.create({
+        mode: "payment",
+        customer_email: clientEmail || undefined,
+        line_items: lines.map((line) => ({
+          quantity: 1,
+          price_data: {
+            currency: "usd",
+            unit_amount: Math.round(line.amount * 100),
+            product_data: { name: line.label },
+          },
+        })),
+        success_url: `${baseUrl}/?invoice_paid=${encodeURIComponent(invoiceId)}`,
+        cancel_url: `${baseUrl}/?invoice_cancelled=${encodeURIComponent(invoiceId)}`,
+        metadata: { organizationId: org, invoiceId },
+      });
+
+      db.prepare(
+        `INSERT INTO business_invoices
+         (id, organization_id, engagement_id, client_name, client_email, title, amount, currency, status, provider, external_ref, payment_url, due_date, paid_at, created_at, updated_at, metadata_json)
+         VALUES (?, ?, '', ?, ?, ?, ?, 'USD', 'sent', 'stripe', ?, ?, ?, NULL, ?, ?, ?)`
+      ).run(
+        invoiceId,
+        org,
+        clientName,
+        clientEmail,
+        title.slice(0, 220),
+        totalAmount,
+        session.id,
+        session.url || "",
+        ts.slice(0, 10),
+        ts,
+        ts,
+        metaJson
+      );
+
+      res.status(201).json({
+        invoiceId,
+        amount: totalAmount,
+        status: "sent",
+        paymentUrl: session.url || "",
+        unlocked: false,
+        entitlements: resolveOrgEntitlements(org),
+      });
+      return;
+    }
+
+    const settleTx = db.transaction(() => {
+      db.prepare(
+        `INSERT INTO business_invoices
+         (id, organization_id, engagement_id, client_name, client_email, title, amount, currency, status, provider, external_ref, payment_url, due_date, paid_at, created_at, updated_at, metadata_json)
+         VALUES (?, ?, '', ?, ?, ?, ?, 'USD', 'paid', 'artex', ?, '', ?, ?, ?, ?, ?)`
+      ).run(
+        invoiceId,
+        org,
+        clientName,
+        clientEmail,
+        title.slice(0, 220),
+        totalAmount,
+        `paywall_${invoiceId.slice(0, 8)}`,
+        ts.slice(0, 10),
+        ts,
+        ts,
+        ts,
+        metaJson
+      );
+
+      fulfillCheckoutItems(org, req.user?.id || null, invoiceId, lines);
+    });
+    settleTx();
+
+    res.status(201).json({
+      invoiceId,
+      title,
+      amount: totalAmount,
+      status: "paid",
+      unlocked: true,
+      entitlements: resolveOrgEntitlements(org),
+    });
+  })
+);
+
+app.use(
+  "/api/v1/business-hub",
+  auth,
+  (req: AuthedRequest, res: Response, next: NextFunction) => {
+    if (req.method === "GET" || req.method === "HEAD") {
+      next();
+      return;
+    }
+    requireFeatureEntitlement("business-hub")(req, res, next);
+  },
+  businessHubRouter
+);
+
+registerLocalAIProvider(app, auth, {
+  getOrgConfig: (req) => getOrgOllamaConfig(orgId(req as AuthedRequest)),
+  saveOrgConfig: (req, cfg) => {
+    const authed = req as AuthedRequest;
+    saveOrgOllamaConfig(orgId(authed), cfg);
+    if (authed.user?.id) {
+      audit(orgId(authed), authed.user.id, "providers.ollama_configured", {
+        baseUrl: cfg.baseUrl || "default",
+        model: cfg.model,
+        bridgeTokenUpdated: Boolean(cfg.bridgeToken || cfg.clearBridgeToken),
+      });
+    }
+  },
+});
+app.use(
+  "/api/v1/providers",
+  auth,
+  createProviderReadinessRouter({
+    isConfigured: providerReady,
+    getOrgOllamaConfig: (req) => getOrgOllamaConfig(orgId(req as AuthedRequest)),
+    defaultModels: DEFAULT_MODELS,
+  })
+);
+
 app.use("/api", (_req, res) => {
   res.status(404).json({ error: "API endpoint not found" });
 });
@@ -7393,6 +9627,19 @@ app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
   });
 });
 
+function resolveDistDirectory(): string | null {
+  const candidates = [
+    path.resolve("dist"),
+    path.resolve(import.meta.dirname || process.cwd(), "dist"),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, "index.html"))) {
+      return dir;
+    }
+  }
+  return null;
+}
+
 async function startServer() {
   if (!isProduction) {
     const { createServer: createViteServer } = await import("vite");
@@ -7402,18 +9649,26 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve("dist");
-    app.use(express.static(distDir));
-    app.get("*", (_req, res) => {
-      res.sendFile(path.join(distDir, "index.html"));
-    });
+    const distDir = resolveDistDirectory();
+    if (distDir) {
+      app.use(express.static(distDir));
+      app.get("*", (_req, res) => {
+        res.sendFile(path.join(distDir, "index.html"));
+      });
+    } else {
+      app.get("*", (_req, res) => {
+        res.status(200).send("<!doctype html><html><body><h1>ARTEX AI</h1><p>Server online. Build frontend assets with npm run build.</p></body></html>");
+      });
+    }
   }
-
-  startBackgroundScheduler();
 
   app.listen(port, "0.0.0.0", () => {
     console.log(`ARTEX AI server running on http://0.0.0.0:${port}`);
+    startBackgroundScheduler();
   });
 }
 
-startServer();
+void startServer().catch((err) => {
+  console.error("Fatal server startup error:", err);
+  process.exit(1);
+});

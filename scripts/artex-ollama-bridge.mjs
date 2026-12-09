@@ -6,10 +6,10 @@
  * ARTEX bridge: http://127.0.0.1:11435
  *
  * Features:
- * - Automatically downloads Llama 3.2 3B if missing.
- * - Discovers locally installed Ollama models.
+ * - Detects already-installed local models (qwen2.5:0.5b, llama3.2:3b, etc.) immediately.
+ * - Downloads qwen2.5:0.5b (or OLLAMA_MODEL) automatically only if no model is installed.
  * - Keeps the selected model loaded with keep_alive: -1.
- * - Provides chat, model discovery, and health endpoints.
+ * - Provides chat, model pull, model discovery, and health endpoints.
  * - Generates a private local access token.
  * - Never silently switches to a cloud model.
  */
@@ -20,11 +20,14 @@ import path from "node:path";
 import fs from "node:fs/promises";
 import crypto from "node:crypto";
 
+const preferredDefault = process.env.OLLAMA_MODEL || "qwen2.5:0.5b";
+
 const CONFIG = {
-  ollama: "http://127.0.0.1:11434",
+  ollama: (process.env.OLLAMA_BASE_URL || "http://127.0.0.1:11434").replace(/\/$/, ""),
   host: "127.0.0.1",
-  port: 11435,
-  defaultModel: "llama3.2:3b",
+  port: Number(process.env.ARTEX_BRIDGE_PORT || 11435),
+  defaultModel: preferredDefault,
+  preferredModels: [preferredDefault, "qwen2.5:0.5b", "llama3.2:3b"],
   keepAlive: -1,
   maxBodyBytes: 2 * 1024 * 1024,
   tokenDirectory: path.join(os.homedir(), ".artex-ollama"),
@@ -32,6 +35,8 @@ const CONFIG = {
 };
 
 let accessToken;
+let activeModel = CONFIG.defaultModel;
+let ollamaVersion = null;
 let modelReady = false;
 let modelPullError = null;
 let lastHealthCheck = null;
@@ -53,7 +58,7 @@ async function initializeToken() {
   console.log("\nARTEX LOCAL ACCESS TOKEN:");
   console.log(accessToken);
   console.log("Saved securely at:", CONFIG.tokenFile);
-  console.log("Enter this token in ARTEX AI's local Ollama settings.\n");
+  console.log("Enter this token in ARTEX AI's Providers or Local Ollama settings.\n");
 }
 
 async function ollamaRequest(endpoint, body) {
@@ -77,46 +82,70 @@ async function getModels() {
   return data.models || [];
 }
 
+function resolveInstalledModel(models, requested) {
+  const names = models.map((item) => item.name).filter(Boolean);
+  const candidates = requested
+    ? [requested, ...CONFIG.preferredModels]
+    : [...CONFIG.preferredModels];
+
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const match = names.find(
+      (name) => name === candidate || name === `${candidate}:latest` || name.startsWith(candidate + ":")
+    );
+    if (match) return match;
+  }
+
+  return names[0] || null;
+}
+
+async function pullOllamaModel(modelName) {
+  console.log(`Downloading ${modelName}...`);
+
+  const response = await ollamaRequest("/api/pull", {
+    name: modelName,
+    stream: true
+  });
+
+  for await (const chunk of response.body) {
+    const lines = chunk.toString().split("\n");
+
+    for (const line of lines) {
+      if (!line.trim()) continue;
+
+      try {
+        const status = JSON.parse(line);
+        if (status.status) process.stdout.write(`\r${status.status}       `);
+      } catch {
+        // Ignore partial streaming JSON fragments.
+      }
+    }
+  }
+
+  console.log(`\nModel ${modelName} download finished.`);
+}
+
 async function ensureModel() {
   console.log("Checking local Ollama connection...");
 
-  await ollamaRequest("/api/version");
+  const verRes = await ollamaRequest("/api/version");
+  const verData = await verRes.json().catch(() => ({}));
+  ollamaVersion = verData.version || null;
 
-  const models = await getModels();
-  const installed = models.some(
-    model => model.name === CONFIG.defaultModel ||
-             model.name.startsWith(CONFIG.defaultModel + ":")
-  );
+  let models = await getModels();
+  let matched = resolveInstalledModel(models);
 
-  if (!installed) {
-    console.log(`Downloading ${CONFIG.defaultModel}...`);
-
-    const response = await ollamaRequest("/api/pull", {
-      name: CONFIG.defaultModel,
-      stream: true
-    });
-
-    for await (const chunk of response.body) {
-      const lines = chunk.toString().split("\n");
-
-      for (const line of lines) {
-        if (!line.trim()) continue;
-
-        try {
-          const status = JSON.parse(line);
-          if (status.status) process.stdout.write(`\r${status.status}       `);
-        } catch {
-          // Ignore partial streaming JSON fragments.
-        }
-      }
-    }
-
-    console.log("\nModel download finished.");
+  if (!matched) {
+    await pullOllamaModel(CONFIG.defaultModel);
+    models = await getModels();
+    matched = resolveInstalledModel(models, CONFIG.defaultModel) || CONFIG.defaultModel;
   }
+
+  activeModel = matched;
 
   // Load and retain the model in Ollama.
   await ollamaRequest("/api/generate", {
-    model: CONFIG.defaultModel,
+    model: activeModel,
     prompt: " ",
     stream: false,
     keep_alive: CONFIG.keepAlive,
@@ -127,12 +156,14 @@ async function ensureModel() {
   modelPullError = null;
   lastHealthCheck = new Date().toISOString();
 
-  console.log(`${CONFIG.defaultModel} is loaded and retained.`);
+  console.log(`${activeModel} is loaded and retained.`);
 }
 
 async function healthCheck() {
   try {
-    await ollamaRequest("/api/version");
+    const verRes = await ollamaRequest("/api/version");
+    const verData = await verRes.json().catch(() => ({}));
+    ollamaVersion = verData.version || ollamaVersion;
     lastHealthCheck = new Date().toISOString();
     return true;
   } catch {
@@ -204,7 +235,9 @@ const server = http.createServer(async (request, response) => {
       success: healthy,
       service: "ARTEX Ollama Local Bridge",
       ollama: CONFIG.ollama,
-      model: CONFIG.defaultModel,
+      model: activeModel,
+      activeModel,
+      version: ollamaVersion,
       modelReady,
       keepAlive: CONFIG.keepAlive,
       lastHealthCheck
@@ -221,14 +254,22 @@ const server = http.createServer(async (request, response) => {
   try {
     if (request.method === "GET" && url.pathname === "/api/status") {
       const models = await getModels();
+      const names = models.map(item => item.name);
+      const chosen = resolveInstalledModel(models, activeModel) || activeModel;
+      activeModel = chosen;
+      if (names.length > 0) {
+        modelReady = true;
+      }
 
       return sendJSON(response, 200, {
         success: true,
         provider: "ollama",
         localOnly: true,
-        model: CONFIG.defaultModel,
+        model: chosen,
+        activeModel: chosen,
+        version: ollamaVersion,
         modelReady,
-        models: models.map(item => item.name),
+        models: names,
         keepAlive: CONFIG.keepAlive,
         lastHealthCheck
       });
@@ -238,6 +279,20 @@ const server = http.createServer(async (request, response) => {
       return sendJSON(response, 200, {
         success: true,
         models: await getModels()
+      });
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/pull") {
+      const body = await readBody(request);
+      const targetModel = typeof body.model === "string" && body.model.trim()
+        ? body.model.trim()
+        : CONFIG.defaultModel;
+      await pullOllamaModel(targetModel);
+      activeModel = targetModel;
+      modelReady = true;
+      return sendJSON(response, 200, {
+        success: true,
+        model: targetModel
       });
     }
 
@@ -266,13 +321,24 @@ const server = http.createServer(async (request, response) => {
         };
       });
 
-      const selectedModel = body.model || CONFIG.defaultModel;
+      const requestedModel = typeof body.model === "string" ? body.model.trim() : "";
       const installedModels = await getModels();
+      const exactInstalled = installedModels.find(
+        item =>
+          item.name === requestedModel ||
+          item.name === `${requestedModel}:latest` ||
+          (requestedModel && item.name.startsWith(requestedModel + ":"))
+      );
+      const selectedModel = exactInstalled
+        ? exactInstalled.name
+        : (!requestedModel && installedModels.length > 0
+            ? resolveInstalledModel(installedModels)
+            : requestedModel || activeModel);
 
       if (!installedModels.some(item => item.name === selectedModel || item.name.startsWith(selectedModel + ":"))) {
         return sendJSON(response, 400, {
           success: false,
-          error: `Model ${selectedModel} is not installed locally.`,
+          error: `Model ${selectedModel} is not installed locally. Pull it via "ollama pull ${selectedModel}" or choose one of: ${installedModels.map(m => m.name).join(", ")}.`,
           installedModels: installedModels.map(item => item.name)
         });
       }
@@ -293,7 +359,7 @@ const server = http.createServer(async (request, response) => {
         success: true,
         provider: "ollama",
         local: true,
-        model: result.model,
+        model: result.model || selectedModel,
         response: result.message?.content || "",
         done: result.done,
         totalDuration: result.total_duration,

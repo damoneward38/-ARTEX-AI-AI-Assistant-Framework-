@@ -20,6 +20,7 @@ export interface CloudSyncStatusInfo {
     tasks: number;
     conversations: number;
     documents: number;
+    businessRecords?: number;
   };
 }
 
