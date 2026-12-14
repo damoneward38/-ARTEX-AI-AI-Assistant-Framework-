@@ -162,6 +162,32 @@ export type WorkspaceAction =
       tab: WorkspaceTabId;
       splitView?: boolean;
       activePane?: 'A' | 'B';
+      businessSection?:
+        | 'native'
+        | 'ghl'
+        | 'revenue'
+        | 'model'
+        | 'contracts'
+        | 'comms'
+        | 'telephony'
+        | 'engagements'
+        | 'ollama'
+        | 'checklist';
+      nativeSubTab?:
+        | 'crm'
+        | 'commerce'
+        | 'vault'
+        | 'contracts'
+        | 'comms'
+        | 'checklist';
+      ghlPanel?:
+        | 'contacts'
+        | 'opportunities'
+        | 'sites'
+        | 'invoices'
+        | 'calendars'
+        | 'conversations'
+        | 'webhooks';
     }
   | {
       type: 'fill_form';
@@ -172,7 +198,15 @@ export type WorkspaceAction =
         | 'workflow'
         | 'chat_prompt'
         | 'work_prompt'
-        | 'council';
+        | 'council'
+        | 'bh_contact'
+        | 'bh_deal'
+        | 'bh_invoice'
+        | 'bh_connection'
+        | 'ghl_config'
+        | 'ghl_contact'
+        | 'ghl_deal'
+        | 'ghl_message';
       fields: Record<string, unknown>;
     }
   | {
@@ -190,6 +224,7 @@ export type WorkspaceAction =
         | 'memories'
         | 'workflows'
         | 'conversations'
+        | 'business'
         | 'admin'
         | 'plan';
     };

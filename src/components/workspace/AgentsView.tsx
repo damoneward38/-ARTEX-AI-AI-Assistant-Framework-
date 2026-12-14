@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { AlertCircle, Bot, CheckCircle2, Pencil, Plus, RefreshCw, Save, Search, Trash2, X } from 'lucide-react';
 import { TranslationBundle } from '../../i18n/translations';
 import { apiRequest } from '../../lib/api';
+import { markLocalMirrorDeleted } from '../../lib/cloudSync';
 import {
   loadUserDraft,
   notifyWorkspaceUpdated,
@@ -240,6 +241,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
     setNotice(null);
     try {
       await apiRequest(`/agents/${agent.id}`, token, { method: 'DELETE' });
+      markLocalMirrorDeleted(userId, 'agents', agent.id);
       if (editingId === agent.id) {
         resetForm();
       }

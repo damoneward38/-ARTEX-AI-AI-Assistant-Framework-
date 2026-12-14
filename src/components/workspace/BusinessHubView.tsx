@@ -15,6 +15,7 @@ import {
   ExternalLink,
   FileSignature,
   FileText,
+  Globe,
   KeyRound,
   Layers,
   Loader2,
@@ -42,9 +43,11 @@ import {
   setLocalOllamaBridgeEnabled,
 } from '../../lib/localOllama';
 import {
+  clearPendingFillForm,
   loadUserDraft,
   notifyWorkspaceUpdated,
   saveUserDraft,
+  subscribeWorkspaceAction,
   subscribeWorkspaceUpdated,
 } from '../../lib/workspaceBridge';
 import {
@@ -73,6 +76,7 @@ import {
 import { BusinessHubClient } from '../../lib/businessHubClient';
 import { RevenueModelPanel } from './RevenueModelPanel';
 import { TelephonyPanel } from './TelephonyPanel';
+import { GhlSitesPanel } from './GhlSitesPanel';
 
 interface BusinessHubViewProps {
   token: string;
@@ -83,6 +87,9 @@ interface BusinessHubViewProps {
 
 interface GhlConfigResponse {
   configured: boolean;
+  externalConfigured?: boolean;
+  mode?: 'local' | 'external';
+  localPrototypeActive?: boolean;
   authMode: 'pit' | 'oauth';
   locationId: string;
   locationName: string;
@@ -181,7 +188,7 @@ type HubSection =
   | 'engagements'
   | 'ollama'
   | 'checklist';
-type GhlDataPanel = 'contacts' | 'opportunities' | 'invoices' | 'calendars' | 'conversations' | 'webhooks';
+type GhlDataPanel = 'contacts' | 'opportunities' | 'sites' | 'invoices' | 'calendars' | 'conversations' | 'webhooks';
 
 const SEVERITY_STYLES: Record<FindingRecord['severity'], string> = {
   critical: 'border-[#FF4D6D] bg-[#8A003C]/30 text-[#FF80AB]',
@@ -339,6 +346,7 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
   const hubClient = useMemo(() => new BusinessHubClient(token), [token]);
   const [nativeHubData, setNativeHubData] = useState<NativeBusinessHubData>({
     dashboard: null,
+    readiness: null,
     organizations: [],
     contacts: [],
     pipelines: [],
@@ -455,6 +463,7 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
     try {
       const [
         dashboard,
+        liveReadiness,
         organizations,
         contactsList,
         pipelinesList,
@@ -471,6 +480,7 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
         checklistRes,
       ] = await Promise.all([
         hubClient.dashboard(),
+        hubClient.readiness().catch(() => null),
         hubClient.organizations(),
         hubClient.contacts(),
         hubClient.pipelines(),
@@ -488,6 +498,7 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
       ]);
       setNativeHubData({
         dashboard,
+        readiness: liveReadiness,
         organizations,
         contacts: contactsList,
         pipelines: pipelinesList,
@@ -516,14 +527,86 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
   }, [loadGhlConfig, loadEngagements, loadBusinessOps, loadNativeHub]);
 
   useEffect(() => {
-    return subscribeWorkspaceUpdated((scope) => {
-      if (scope === 'all' || scope === 'plan') {
+    const unsubUpdated = subscribeWorkspaceUpdated((scope) => {
+      if (scope === 'all' || scope === 'plan' || scope === 'business') {
         void loadGhlConfig();
         void loadEngagements();
         void loadBusinessOps();
         void loadNativeHub();
       }
     });
+
+    const unsubAction = subscribeWorkspaceAction((action) => {
+      if (action.type === 'navigate' && action.tab === 'business') {
+        setError(null);
+        if (action.businessSection) {
+          setSection(action.businessSection);
+        } else if (action.ghlPanel) {
+          setSection('ghl');
+        } else if (action.nativeSubTab) {
+          setSection('native');
+        }
+        if (action.ghlPanel) {
+          setGhlPanel(action.ghlPanel);
+        }
+      } else if (action.type === 'fill_form') {
+        const f = action.fields || {};
+        if (action.target === 'ghl_config') {
+          clearPendingFillForm('ghl_config');
+          setSection('ghl');
+          setError(null);
+          if (f.authMode === 'pit' || f.authMode === 'oauth') setAuthMode(f.authMode);
+          if (typeof f.locationId === 'string') setLocationId(f.locationId);
+          if (typeof f.oauthClientId === 'string') setOauthClientId(f.oauthClientId);
+          setNotice('AI pre-filled GoHighLevel configuration fields — add secret token/key if needed and click Save.');
+        } else if (action.target === 'ghl_contact') {
+          clearPendingFillForm('ghl_contact');
+          setSection('ghl');
+          setGhlPanel('contacts');
+          setError(null);
+          if (typeof f.firstName === 'string') setNewContactFirst(f.firstName);
+          if (typeof f.lastName === 'string') setNewContactLast(f.lastName);
+          if (typeof f.email === 'string') setNewContactEmail(f.email);
+          if (typeof f.phone === 'string') setNewContactPhone(f.phone);
+          if (typeof f.company === 'string') setNewContactCompany(f.company);
+          setNotice('AI pre-filled GoHighLevel contact form — review and click Add Contact.');
+        } else if (action.target === 'ghl_deal') {
+          clearPendingFillForm('ghl_deal');
+          setSection('ghl');
+          setGhlPanel('opportunities');
+          setError(null);
+          const nameVal = typeof f.dealName === 'string' ? f.dealName : typeof f.name === 'string' ? f.name : undefined;
+          if (nameVal !== undefined) setNewDealName(nameVal);
+          if (f.monetaryValue !== undefined) setNewDealValue(String(f.monetaryValue));
+          if (typeof f.contactId === 'string') setNewDealContactId(f.contactId);
+          if (typeof f.pipelineId === 'string') setNewDealPipelineId(f.pipelineId);
+          setNotice('AI pre-filled GoHighLevel opportunity form — review and click Create Deal.');
+        } else if (action.target === 'ghl_message') {
+          clearPendingFillForm('ghl_message');
+          setSection('ghl');
+          setGhlPanel('conversations');
+          setError(null);
+          if (typeof f.contactId === 'string') setMsgContactId(f.contactId);
+          if (f.messageType === 'Email' || f.messageType === 'SMS') setMsgType(f.messageType);
+          if (typeof f.subject === 'string') setMsgSubject(f.subject);
+          if (typeof f.body === 'string') setMsgBody(f.body);
+          setNotice('AI drafted GoHighLevel message — review and send when ready.');
+        } else if (
+          action.target === 'bh_contact' ||
+          action.target === 'bh_deal' ||
+          action.target === 'bh_invoice' ||
+          action.target === 'bh_connection'
+        ) {
+          setSection('native');
+          setError(null);
+        }
+      }
+    });
+
+    return () => {
+      unsubUpdated();
+      unsubAction();
+    };
   }, [loadGhlConfig, loadEngagements, loadBusinessOps, loadNativeHub]);
 
   useEffect(() => {
@@ -550,8 +633,7 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
     return () => window.removeEventListener('message', onMessage);
   }, [loadGhlConfig]);
 
-  const loadLiveGhlPanel = async (panel: GhlDataPanel = ghlPanel) => {
-    if (!ghlConfig?.configured) return;
+  const loadLiveGhlPanel = useCallback(async (panel: GhlDataPanel = ghlPanel) => {
     setLoadingGhlData(true);
     setError(null);
     try {
@@ -595,13 +677,13 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
     } finally {
       setLoadingGhlData(false);
     }
-  };
+  }, [ghlPanel, ghlSearch, selectedPipelineId, newDealPipelineId, token, loadGhlConfig]);
 
   useEffect(() => {
-    if (section === 'ghl' && ghlConfig?.configured) {
+    if (section === 'ghl') {
       void loadLiveGhlPanel(ghlPanel);
     }
-  }, [section, ghlPanel, ghlConfig?.configured]);
+  }, [section, ghlPanel, loadLiveGhlPanel]);
 
   const handleSaveGhlConfig = async (e: React.FormEvent, generateSecret = false) => {
     e.preventDefault();
@@ -1275,9 +1357,11 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
             </div>
           </div>
           <div className="rounded-lg border border-white/10 bg-[var(--surface)] px-3 py-2">
-            <div className="text-[#B39DDB]">GHL (Optional)</div>
-            <div className={`font-semibold mt-0.5 ${ghlConfig?.configured ? 'text-[#4ADE80]' : 'text-[#E0E0E0]/65'}`}>
-              {ghlConfig?.configured ? ghlConfig.locationName || 'Connected' : 'Optional · Off'}
+            <div className="text-[#B39DDB]">GoHighLevel CRM</div>
+            <div className="font-semibold mt-0.5 text-[#4ADE80]">
+              {ghlConfig?.externalConfigured
+                ? ghlConfig.locationName || 'External Connected'
+                : 'Local Prototype · Active'}
             </div>
           </div>
           <div className="rounded-lg border border-white/10 bg-[var(--surface)] px-3 py-2">
@@ -1340,7 +1424,7 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
         {(
           [
             { id: 'native', label: 'Native Business Hub', icon: ShieldCheck },
-            { id: 'ghl', label: 'GoHighLevel (Optional)', icon: Building2 },
+            { id: 'ghl', label: 'GoHighLevel CRM', icon: Building2 },
             { id: 'revenue', label: 'Revenue & Retainers', icon: CreditCard },
             { id: 'model', label: 'Revenue Model & GTM', icon: TrendingUp },
             { id: 'contracts', label: 'Contracts & E-Sign', icon: FileSignature },
@@ -1425,20 +1509,26 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
             >
               <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-3">
                 <div>
-                  <h2 className="text-sm font-semibold text-[#E0E0E0]">GoHighLevel API v2 Connection</h2>
-                  <p className="text-[11px] font-mono-tabular text-[#B39DDB]">
-                    services.leadconnectorhq.com · Version: 2021-07-28
+                  <h2 className="text-sm font-semibold text-[#E0E0E0]">GoHighLevel Local Prototype</h2>
+                  <p className="text-[11px] font-mono-tabular text-[#4ADE80]">
+                    {ghlConfig?.externalConfigured
+                      ? `Synced External Location (${ghlConfig.locationName || ghlConfig.locationId})`
+                      : 'Active Locally · Zero API Keys or Tokens Required'}
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={handleTestGhlConnection}
-                  disabled={testingGhl || !locationId.trim()}
+                  disabled={testingGhl}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#00B8D4]/40 bg-[#00B8D4]/10 text-xs font-medium text-[#00B8D4] hover:bg-[#00B8D4] hover:text-[#141417] disabled:opacity-50 cursor-pointer"
                 >
                   {testingGhl ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                  <span>Test API</span>
+                  <span>Verify Engine</span>
                 </button>
+              </div>
+
+              <div className="rounded-lg border border-[#4ADE80]/30 bg-[#4ADE80]/10 px-3 py-2 text-[11px] text-[#E0E0E0]">
+                Open-source reverse-engineered GoHighLevel workspace runs 100% locally in SQLite out of the box. External Location ID / PIT / OAuth fields below are strictly optional.
               </div>
 
               <div className="grid grid-cols-2 gap-2">
@@ -1625,6 +1715,7 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
                     [
                       { id: 'contacts', label: 'Contacts', icon: Users },
                       { id: 'opportunities', label: 'Deals / Pipelines', icon: DollarSign },
+                      { id: 'sites', label: 'Websites & Funnels', icon: Globe },
                       { id: 'invoices', label: 'Invoices', icon: FileText },
                       { id: 'calendars', label: 'Calendars', icon: Calendar },
                       { id: 'conversations', label: 'Messages', icon: MessageSquare },
@@ -1650,37 +1741,27 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
                   })}
                 </div>
 
-                {ghlConfig?.configured && (
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      value={ghlSearch}
-                      onChange={(e) => setGhlSearch(e.target.value)}
-                      placeholder="Search GHL..."
-                      className="px-2.5 py-1.5 rounded-md bg-[var(--bg)] border border-white/15 text-xs text-[#E0E0E0] focus:outline-none focus:border-[#00B8D4] w-36"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => void loadLiveGhlPanel(ghlPanel)}
-                      disabled={loadingGhlData}
-                      className="p-1.5 rounded-md border border-white/15 bg-[var(--bg)] text-[#00B8D4] hover:border-[#00B8D4] cursor-pointer"
-                      aria-label="Refresh GHL panel"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${loadingGhlData ? 'animate-spin' : ''}`} />
-                    </button>
-                  </div>
-                )}
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={ghlSearch}
+                    onChange={(e) => setGhlSearch(e.target.value)}
+                    placeholder="Search GHL..."
+                    className="px-2.5 py-1.5 rounded-md bg-[var(--bg)] border border-white/15 text-xs text-[#E0E0E0] focus:outline-none focus:border-[#00B8D4] w-36"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void loadLiveGhlPanel(ghlPanel)}
+                    disabled={loadingGhlData}
+                    className="p-1.5 rounded-md border border-white/15 bg-[var(--bg)] text-[#00B8D4] hover:border-[#00B8D4] cursor-pointer"
+                    aria-label="Refresh GHL panel"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingGhlData ? 'animate-spin' : ''}`} />
+                  </button>
+                </div>
               </div>
 
-              {!ghlConfig?.configured && ghlPanel !== 'webhooks' ? (
-                <div className="py-10 text-center space-y-2 text-xs text-[#E0E0E0]/70">
-                  <KeyRound className="w-7 h-7 text-[#00B8D4] mx-auto" />
-                  <p className="font-medium text-[#E0E0E0]">Connect your GoHighLevel Location first</p>
-                  <p className="max-w-md mx-auto text-[#B39DDB]">
-                    Enter your Location ID and either a Private Integration Token (recommended) or OAuth 2.0 credentials to stream live Contacts, Pipelines, Deals, Invoices, Calendars, and Conversations via API v2.
-                  </p>
-                </div>
-              ) : ghlPanel === 'contacts' ? (
+              {ghlPanel === 'contacts' ? (
                 <div className="space-y-4">
                   <form onSubmit={handleCreateContact} className="grid grid-cols-1 sm:grid-cols-6 gap-2 border border-white/10 rounded-lg p-3 bg-[var(--bg)]">
                     <input
@@ -1809,10 +1890,9 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
                     />
                     <input
                       type="text"
-                      required
                       value={newDealContactId}
                       onChange={(e) => setNewDealContactId(e.target.value)}
-                      placeholder="GHL Contact ID"
+                      placeholder="Contact ID / Name (optional)"
                       className="px-2.5 py-1.5 rounded bg-[var(--surface)] border border-white/15 text-xs font-mono-tabular text-[#E0E0E0]"
                     />
                     <input
@@ -1867,6 +1947,14 @@ export const BusinessHubView: React.FC<BusinessHubViewProps> = ({
                     )}
                   </div>
                 </div>
+              ) : ghlPanel === 'sites' ? (
+                <GhlSitesPanel
+                  token={token}
+                  searchQuery={ghlSearch}
+                  onNotice={(msg) => setNotice(msg)}
+                  onError={(msg) => setError(msg)}
+                  onLeadOrPageUpdated={() => notifyWorkspaceUpdated('business')}
+                />
               ) : ghlPanel === 'invoices' ? (
                 <div className="space-y-2 max-h-[380px] overflow-y-auto">
                   {invoices.length === 0 ? (

@@ -1,19 +1,33 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Download,
+  FileCode2,
+  FileText,
+  FolderOpen,
   Loader2,
   MessageSquarePlus,
   Mic,
   MicOff,
+  Paperclip,
+  Plus,
   Send,
   Sparkles,
   Square,
   Trash2,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { Locale, TranslationBundle } from '../../i18n/translations';
-import { apiRequest, VoiceName, WorkspaceAction } from '../../lib/api';
+import {
+  apiRequest,
+  downloadDocumentFile,
+  uploadDocumentFile,
+  VoiceName,
+  WorkspaceAction,
+} from '../../lib/api';
+import { markLocalMirrorDeleted } from '../../lib/cloudSync';
 import {
   ARTEXLocalOllama,
   isLocalOllamaBridgeSelected,
@@ -28,6 +42,7 @@ import {
   subscribeWorkspaceAction,
   subscribeWorkspaceUpdated,
 } from '../../lib/workspaceBridge';
+import type { UploadedDocumentMeta } from '../../shared/plugins';
 import { ContinuousVoiceBar } from './ContinuousVoiceBar';
 
 interface ConversationSummary {
@@ -41,6 +56,7 @@ interface ConversationSummary {
 interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
+  attachments?: UploadedDocumentMeta[];
   provider?: string;
   model?: string;
   created_at?: string;
@@ -66,6 +82,12 @@ interface ChatDraft {
   prompt: string;
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export const ChatView: React.FC<ChatViewProps> = ({
   token,
   userId,
@@ -86,6 +108,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
   });
 
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [savedDocuments, setSavedDocuments] = useState<UploadedDocumentMeta[]>([]);
+  const [conversationDocs, setConversationDocs] = useState<UploadedDocumentMeta[]>([]);
+  const [attachedDocs, setAttachedDocs] = useState<UploadedDocumentMeta[]>([]);
+  const [uploadingDoc, setUploadingDoc] = useState(false);
+  const [sidebarTab, setSidebarTab] = useState<'chats' | 'files'>('chats');
   const [activeConversationId, setActiveConversationId] = useState<string | null>(
     initialDraft.activeConversationId
   );
@@ -103,6 +130,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
   isActiveRef.current = isActive;
   const isVoiceTargetRef = useRef(isVoiceTarget ?? isActive);
   isVoiceTargetRef.current = isVoiceTarget ?? isActive;
+  const activeConvIdRef = useRef(activeConversationId);
+  activeConvIdRef.current = activeConversationId;
+  const messagesLenRef = useRef(messages.length);
+  messagesLenRef.current = messages.length;
 
   const voiceRef = useRef(voice);
   voiceRef.current = voice;
@@ -118,37 +149,51 @@ export const ChatView: React.FC<ChatViewProps> = ({
     });
   }, [userId, activeConversationId, provider, model, prompt]);
 
-  const selectConversation = async (id: string) => {
+  const selectConversation = async (
+    id: string,
+    options: { silentNotFound?: boolean } = {}
+  ) => {
     setError(null);
     setActiveConversationId(id);
     try {
-      const data = await apiRequest<{ messages?: ChatMessage[] }>(
-        `/conversations/${id}`,
-        token
-      );
+      const data = await apiRequest<{
+        messages?: ChatMessage[];
+        documents?: UploadedDocumentMeta[];
+      }>(`/conversations/${id}`, token);
       setMessages(Array.isArray(data?.messages) ? data.messages : []);
+      setConversationDocs(Array.isArray(data?.documents) ? data.documents : []);
     } catch (err) {
-      setError((err as Error).message);
+      if (!options.silentNotFound) {
+        setError((err as Error).message);
+      }
     }
   };
 
   const loadConversations = async (hydrateIfMissing = false) => {
     try {
-      const list = await apiRequest<ConversationSummary[]>('/conversations', token);
+      const [list, docs] = await Promise.all([
+        apiRequest<ConversationSummary[]>('/conversations', token),
+        apiRequest<UploadedDocumentMeta[]>('/documents', token),
+      ]);
       const safeList = Array.isArray(list) ? list : [];
       setConversations(safeList);
+      setSavedDocuments(Array.isArray(docs) ? docs : []);
+
+      const currentId = activeConvIdRef.current;
       if (hydrateIfMissing && safeList.length > 0) {
-        const currentId = activeConversationId;
         if (currentId && safeList.some((c) => c.id === currentId)) {
-          await selectConversation(currentId);
+          await selectConversation(currentId, { silentNotFound: true });
         } else if (!currentId && safeList[0]) {
-          await selectConversation(safeList[0].id);
+          await selectConversation(safeList[0].id, { silentNotFound: true });
         }
-      } else if (activeConversationId && safeList.some((c) => c.id === activeConversationId)) {
-        // Hydrate restored conversation on reload if messages haven't loaded yet
-        if (messages.length === 0) {
-          await selectConversation(activeConversationId);
-        }
+      } else if (
+        currentId &&
+        safeList.some((c) => c.id === currentId) &&
+        messagesLenRef.current === 0
+      ) {
+        await selectConversation(currentId, { silentNotFound: true });
+      } else if (!currentId && safeList.length > 0 && messagesLenRef.current === 0) {
+        await selectConversation(safeList[0].id, { silentNotFound: true });
       }
     } catch (err) {
       setError((err as Error).message);
@@ -162,7 +207,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   useEffect(() => {
     const unsubUpdated = subscribeWorkspaceUpdated((scope) => {
       if (scope === 'conversations' || scope === 'all') {
-        void loadConversations(false);
+        void loadConversations(scope === 'all');
       }
     });
 
@@ -184,6 +229,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const handleNewChat = () => {
     setActiveConversationId(null);
     setMessages([]);
+    setConversationDocs([]);
     setError(null);
   };
 
@@ -192,9 +238,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setError(null);
     try {
       await apiRequest(`/conversations/${id}`, token, { method: 'DELETE' });
+      markLocalMirrorDeleted(userId, 'conversations', id);
       if (activeConversationId === id) {
         setActiveConversationId(null);
         setMessages([]);
+        setConversationDocs([]);
       }
       await loadConversations(false);
       notifyWorkspaceUpdated('conversations');
@@ -203,8 +251,60 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
+  const handleFilesSelected = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const list = Array.from(files).slice(0, 5);
+    setUploadingDoc(true);
+    setError(null);
+    try {
+      const uploaded: UploadedDocumentMeta[] = [];
+      for (const file of list) {
+        const meta = await uploadDocumentFile(
+          file,
+          token,
+          activeConversationId || undefined
+        );
+        uploaded.push(meta);
+      }
+      setAttachedDocs((prev) => [...prev, ...uploaded].slice(0, 6));
+      if (uploaded.length > 0) {
+        await loadConversations(false);
+        notifyWorkspaceUpdated('conversations');
+      }
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setUploadingDoc(false);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+    }
+  };
+
+  const handleDeleteSavedDoc = async (docId: string, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    setError(null);
+    try {
+      await apiRequest(`/documents/${docId}`, token, { method: 'DELETE' });
+      markLocalMirrorDeleted(userId, 'documents', docId);
+      setAttachedDocs((prev) => prev.filter((d) => d.id !== docId));
+      setConversationDocs((prev) => prev.filter((d) => d.id !== docId));
+      await loadConversations(false);
+      notifyWorkspaceUpdated('conversations');
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  };
+
+  const handleAttachExistingDoc = (doc: UploadedDocumentMeta) => {
+    setAttachedDocs((prev) =>
+      prev.some((d) => d.id === doc.id) ? prev : [...prev, doc].slice(0, 6)
+    );
+  };
+
   const queuedVoiceMessagesRef = useRef<string[]>([]);
   const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dictationBasePromptRef = useRef('');
 
   const sendPromptText = async (
@@ -224,6 +324,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       }
       return;
     }
+    const docsSnapshot = [...attachedDocs];
     setError(null);
     setSending(true);
     voiceRef.current.notifyContinuousProcessing();
@@ -253,8 +354,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
       }
 
       if (provider === 'ollama' && useBrowserLocalOllama) {
+        const docContext =
+          docsSnapshot.length > 0
+            ? `\n\nAttached files:\n${docsSnapshot
+                .map((d) => `- ${d.filename}: ${d.previewText || '(binary attachment)'}`)
+                .join('\n')}`
+            : '';
+
         const localRes = await sendToARTEXLocalModel({
-          prompt: currentPrompt,
+          prompt: `${currentPrompt}${docContext}`,
           history: messages.slice(-14).map((m) => ({
             role: m.role,
             content: m.content,
@@ -277,6 +385,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 answer: resolvedAnswer,
                 provider: 'ollama',
                 model: resolvedModel,
+                documentIds: docsSnapshot.map((d) => d.id),
               }),
             }
           );
@@ -300,6 +409,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             provider,
             model: model.trim() || undefined,
             conversationId: activeConversationId || undefined,
+            documentIds: docsSnapshot.map((d) => d.id),
             ...(options.fromVoice ? { voiceMode: true } : {}),
             workspaceContext: {
               activeTab: isActiveRef.current ? 'chat' : 'work',
@@ -318,10 +428,28 @@ export const ChatView: React.FC<ChatViewProps> = ({
       if (resolvedConvId) {
         setActiveConversationId(resolvedConvId);
       }
+      setAttachedDocs([]);
+      if (docsSnapshot.length > 0) {
+        setConversationDocs((prev) => {
+          const seen = new Set(prev.map((d) => d.id));
+          return [...docsSnapshot.filter((d) => !seen.has(d.id)), ...prev];
+        });
+      }
       setMessages((prev) => [
         ...prev,
-        { role: 'user', content: currentPrompt, provider: resolvedProvider, model: resolvedModel },
-        { role: 'assistant', content: resolvedAnswer, provider: resolvedProvider, model: resolvedModel },
+        {
+          role: 'user',
+          content: currentPrompt,
+          attachments: docsSnapshot,
+          provider: resolvedProvider,
+          model: resolvedModel,
+        },
+        {
+          role: 'assistant',
+          content: resolvedAnswer,
+          provider: resolvedProvider,
+          model: resolvedModel,
+        },
       ]);
       setPrompt('');
       void loadConversations(false);
@@ -463,50 +591,131 @@ export const ChatView: React.FC<ChatViewProps> = ({
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Conversation History */}
-        <div className="lg:col-span-4 bg-[var(--surface)] border border-white/10 rounded-xl p-4">
-          <h2 className="text-xs font-medium text-[var(--accent-3)] mb-3">
-            {t.conversationsTitle}
-          </h2>
-          {!Array.isArray(conversations) || conversations.length === 0 ? (
-            <p className="text-xs text-[var(--text)]/60 py-4">{t.emptyConversations}</p>
-          ) : (
-            <ul className="space-y-1.5 max-h-[460px] overflow-y-auto">
-              {conversations.map((conv) => {
-                const active = conv.id === activeConversationId;
-                return (
-                  <li key={conv.id} className="group flex items-stretch gap-1">
-                    <button
-                      type="button"
-                      onClick={() => selectConversation(conv.id)}
-                      className={`flex-1 min-w-0 text-start px-3 py-2.5 rounded-lg text-xs transition-colors cursor-pointer ${
-                        active
-                          ? 'bg-[var(--accent-1)]/15 text-[var(--accent-1)] border border-[var(--accent-1)]/30'
-                          : 'text-[var(--text)]/85 hover:bg-white/[0.04] border border-transparent'
-                      }`}
-                    >
-                      <div className="font-medium truncate">{conv.title}</div>
-                      {conv.last_message_preview && (
-                        <div className="text-[11px] text-[var(--text)]/55 truncate mt-0.5">
-                          {conv.last_message_preview}
-                        </div>
-                      )}
-                      <div className="font-mono-tabular text-[11px] text-[var(--text)]/45 mt-0.5 flex items-center justify-between">
-                        <span>{new Date(conv.created_at).toLocaleDateString()}</span>
-                        {typeof conv.message_count === 'number' && (
-                          <span>{conv.message_count} msg</span>
+        {/* Conversation History & Saved Files */}
+        <div className="lg:col-span-4 bg-[var(--surface)] border border-white/10 rounded-xl p-4 space-y-3">
+          <div className="flex items-center gap-2 border-b border-white/10 pb-2.5">
+            <button
+              type="button"
+              onClick={() => setSidebarTab('chats')}
+              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                sidebarTab === 'chats'
+                  ? 'bg-[var(--accent-1)]/15 text-[var(--accent-1)] border border-[var(--accent-1)]/40'
+                  : 'text-[var(--accent-3)] hover:text-white border border-transparent'
+              }`}
+            >
+              {t.conversationsTitle} ({conversations.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSidebarTab('files')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                sidebarTab === 'files'
+                  ? 'bg-[var(--accent-1)]/15 text-[var(--accent-1)] border border-[var(--accent-1)]/40'
+                  : 'text-[var(--accent-3)] hover:text-white border border-transparent'
+              }`}
+            >
+              <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Files ({savedDocuments.length})</span>
+            </button>
+          </div>
+
+          {sidebarTab === 'chats' ? (
+            !Array.isArray(conversations) || conversations.length === 0 ? (
+              <p className="text-xs text-[var(--text)]/60 py-4">{t.emptyConversations}</p>
+            ) : (
+              <ul className="space-y-1.5 max-h-[460px] overflow-y-auto">
+                {conversations.map((conv) => {
+                  const active = conv.id === activeConversationId;
+                  return (
+                    <li key={conv.id} className="group flex items-stretch gap-1">
+                      <button
+                        type="button"
+                        onClick={() => selectConversation(conv.id)}
+                        className={`flex-1 min-w-0 text-start px-3 py-2.5 rounded-lg text-xs transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-[var(--accent-1)]/15 text-[var(--accent-1)] border border-[var(--accent-1)]/30'
+                            : 'text-[var(--text)]/85 hover:bg-white/[0.04] border border-transparent'
+                        }`}
+                      >
+                        <div className="font-medium truncate">{conv.title}</div>
+                        {conv.last_message_preview && (
+                          <div className="text-[11px] text-[var(--text)]/55 truncate mt-0.5">
+                            {conv.last_message_preview}
+                          </div>
                         )}
+                        <div className="font-mono-tabular text-[11px] text-[var(--text)]/45 mt-0.5 flex items-center justify-between">
+                          <span>{new Date(conv.created_at).toLocaleDateString()}</span>
+                          {typeof conv.message_count === 'number' && (
+                            <span>{conv.message_count} msg</span>
+                          )}
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => handleDeleteConversation(conv.id, e)}
+                        aria-label={deleteLabel}
+                        title={deleteLabel}
+                        className="px-2 rounded-lg text-[var(--text)]/45 hover:text-[#FF80AB] hover:bg-white/[0.04] transition-colors cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )
+          ) : savedDocuments.length === 0 ? (
+            <p className="text-xs text-[var(--text)]/60 py-4">
+              No saved files yet. Attach a file in the composer below to keep it stored across sessions.
+            </p>
+          ) : (
+            <ul className="space-y-2 max-h-[460px] overflow-y-auto">
+              {savedDocuments.map((doc) => {
+                const alreadyAttached = attachedDocs.some((d) => d.id === doc.id);
+                return (
+                  <li
+                    key={doc.id}
+                    className="rounded-lg border border-white/10 bg-[#1A1A1D] p-2.5 space-y-2 text-xs"
+                  >
+                    <div className="flex items-center gap-1.5 font-medium text-[#E0E0E0] truncate">
+                      <FileText className="w-3.5 h-3.5 text-[#00B8D4] shrink-0" aria-hidden="true" />
+                      <span className="truncate">{doc.filename}</span>
+                    </div>
+                    <div className="flex items-center justify-between text-[10px] font-mono-tabular text-[#B39DDB]">
+                      <span>{formatBytes(doc.sizeBytes)}</span>
+                      <span>{new Date(doc.createdAt).toLocaleDateString()}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/10">
+                      <button
+                        type="button"
+                        onClick={() => handleAttachExistingDoc(doc)}
+                        disabled={alreadyAttached}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#00B8D4]/40 text-[11px] text-[#00B8D4] hover:bg-[#00B8D4]/15 disabled:opacity-50 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" aria-hidden="true" />
+                        <span>{alreadyAttached ? 'Attached' : 'Attach'}</span>
+                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void downloadDocumentFile(doc.id, doc.filename, token)}
+                          title={`Download ${doc.filename}`}
+                          aria-label={`Download ${doc.filename}`}
+                          className="p-1 text-[#E0E0E0]/70 hover:text-[#00B8D4] cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => void handleDeleteSavedDoc(doc.id, e)}
+                          title={deleteLabel}
+                          aria-label={`Delete ${doc.filename}`}
+                          className="p-1 text-[#E0E0E0]/50 hover:text-[#FF80AB] cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
                       </div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => handleDeleteConversation(conv.id, e)}
-                      aria-label={deleteLabel}
-                      title={deleteLabel}
-                      className="px-2 rounded-lg text-[var(--text)]/45 hover:text-[#FF80AB] hover:bg-white/[0.04] transition-colors cursor-pointer shrink-0"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    </button>
+                    </div>
                   </li>
                 );
               })}
@@ -559,6 +768,41 @@ export const ChatView: React.FC<ChatViewProps> = ({
               )}
             </div>
           </div>
+
+          {conversationDocs.length > 0 && (
+            <div className="rounded-lg border border-white/10 bg-[#1A1A1D] px-3 py-2 flex flex-wrap items-center gap-2 text-xs">
+              <span className="inline-flex items-center gap-1.5 text-[#B39DDB] font-medium">
+                <FolderOpen className="w-3.5 h-3.5 text-[#00B8D4]" aria-hidden="true" />
+                <span>Saved files ({conversationDocs.length}):</span>
+              </span>
+              {conversationDocs.map((doc) => (
+                <span
+                  key={doc.id}
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-white/10 bg-[#232327] text-[#E0E0E0] font-mono-tabular"
+                >
+                  <span className="max-w-[160px] truncate">{doc.filename}</span>
+                  <button
+                    type="button"
+                    onClick={() => void downloadDocumentFile(doc.id, doc.filename, token)}
+                    title={`Download ${doc.filename}`}
+                    aria-label={`Download ${doc.filename}`}
+                    className="text-[#00B8D4] hover:text-white cursor-pointer"
+                  >
+                    <Download className="w-3 h-3" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleAttachExistingDoc(doc)}
+                    title={`Attach ${doc.filename}`}
+                    aria-label={`Attach ${doc.filename}`}
+                    className="text-[#B39DDB] hover:text-[#00B8D4] cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" aria-hidden="true" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
 
           <div className="min-h-[260px] max-h-[420px] overflow-y-auto space-y-4 pe-1">
             {messages.length === 0 ? (
@@ -622,6 +866,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         </button>
                       )}
                     </div>
+                    {msg.attachments && msg.attachments.length > 0 && (
+                      <div className="flex flex-wrap gap-3 text-xs text-[#00B8D4] font-mono-tabular mb-2">
+                        {msg.attachments.map((doc) => (
+                          <span key={doc.id} className="inline-flex items-center gap-1.5">
+                            <FileCode2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>{doc.filename}</span>
+                            <span className="text-[#E0E0E0]/45">({formatBytes(doc.sizeBytes)})</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     <div className="text-sm leading-relaxed text-[#E0E0E0] whitespace-pre-wrap break-words">
                       {msg.content}
                     </div>
@@ -642,6 +897,41 @@ export const ChatView: React.FC<ChatViewProps> = ({
           )}
 
           <form onSubmit={handleSend} className="space-y-3 border-t border-white/10 pt-4">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept=".txt,.md,.markdown,.json,.yaml,.yml,.csv,.log,.ts,.tsx,.js,.jsx,.mjs,.cjs,.py,.go,.rs,.java,.c,.cpp,.h,.hpp,.cs,.rb,.php,.sql,.sh,.html,.css,.xml,.pdf,.png,.jpg,.jpeg,.webp"
+              onChange={(e) => void handleFilesSelected(e.target.files)}
+              className="hidden"
+            />
+
+            {attachedDocs.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="text-[#B39DDB]">Attached:</span>
+                {attachedDocs.map((doc) => (
+                  <span
+                    key={doc.id}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[#00B8D4]/40 bg-[#1A1A1D] text-[#E0E0E0] font-mono-tabular"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-[#00B8D4]" aria-hidden="true" />
+                    <span className="max-w-[180px] truncate">{doc.filename}</span>
+                    <span className="text-[#E0E0E0]/50">({formatBytes(doc.sizeBytes)})</span>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${doc.filename}`}
+                      onClick={() =>
+                        setAttachedDocs((prev) => prev.filter((d) => d.id !== doc.id))
+                      }
+                      className="text-[#E0E0E0]/60 hover:text-[#FF80AB] cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <button
@@ -694,6 +984,20 @@ export const ChatView: React.FC<ChatViewProps> = ({
             <div className="flex flex-wrap items-center justify-end gap-2.5">
               <button
                 type="button"
+                disabled={uploadingDoc || sending}
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[42px] rounded-lg border border-white/15 bg-[var(--bg)] text-xs sm:text-sm font-medium text-[var(--text)] hover:border-[var(--accent-1)] hover:text-[var(--accent-1)] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {uploadingDoc ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-1)]" aria-hidden="true" />
+                ) : (
+                  <Paperclip className="w-4 h-4 text-[var(--accent-1)]" aria-hidden="true" />
+                )}
+                <span>{uploadingDoc ? 'Uploading…' : 'Upload File'}</span>
+              </button>
+
+              <button
+                type="button"
                 disabled={sending || voice.isTranscribing}
                 onClick={() => {
                   if (voice.isRecording) {
@@ -741,7 +1045,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
               <button
                 type="submit"
-                disabled={sending || !prompt.trim() || voice.isTranscribing}
+                disabled={sending || uploadingDoc || !prompt.trim() || voice.isTranscribing}
                 className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[42px] rounded-lg bg-[var(--accent-2)] text-white text-sm font-medium hover:bg-[var(--accent-1)] hover:text-[#141417] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Send className="w-4 h-4" aria-hidden="true" />

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { AlertCircle, CheckCircle2, Database, Search, Trash2 } from 'lucide-react';
 import { TranslationBundle } from '../../i18n/translations';
 import { apiRequest } from '../../lib/api';
+import { markLocalMirrorDeleted } from '../../lib/cloudSync';
 import {
   loadUserDraft,
   notifyWorkspaceUpdated,
@@ -131,6 +132,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ token, userId, t }) => {
     setError(null);
     try {
       await apiRequest(`/memory/${id}`, token, { method: 'DELETE' });
+      markLocalMirrorDeleted(userId, 'memories', id);
       setMemories((prev) => prev.filter((item) => item.id !== id));
       notifyWorkspaceUpdated('memories');
     } catch (err) {

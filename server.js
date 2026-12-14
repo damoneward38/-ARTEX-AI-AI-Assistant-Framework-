@@ -7,7 +7,7 @@ import rateLimit from "express-rate-limit";
 import Database from "better-sqlite3";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
-import crypto5 from "node:crypto";
+import crypto6 from "node:crypto";
 import fs2 from "node:fs";
 import os from "node:os";
 import path2 from "node:path";
@@ -1586,984 +1586,7 @@ function getPluginCatalogPayload() {
 }
 
 // server/workspaceAgent.ts
-import { Type } from "@google/genai";
-var VALID_TABS = /* @__PURE__ */ new Set([
-  "work",
-  "chat",
-  "agents",
-  "tasks",
-  "council",
-  "memory",
-  "workflows",
-  "business",
-  "pricing",
-  "admin",
-  "spectacle"
-]);
-var VALID_PROVIDERS = /* @__PURE__ */ new Set(["gemini", "openai", "anthropic", "ollama"]);
-var VALID_PLANS = /* @__PURE__ */ new Set([
-  "free",
-  "core-essential",
-  "core-integrations",
-  "core-enterprise",
-  "api-only",
-  "white-label"
-]);
-var DEFAULT_MODELS = {
-  gemini: "gemini-4-hydrogen",
-  openai: "gpt-4o-mini",
-  anthropic: "claude-3-5-haiku-latest",
-  ollama: "qwen2.5:0.5b"
-};
-function parsePluginList(raw) {
-  if (!Array.isArray(raw)) return [];
-  return Array.from(
-    new Set(
-      raw.filter(
-        (item) => typeof item === "string" && isValidPluginId(item)
-      )
-    )
-  ).slice(0, 10);
-}
-function parsePluginIdsJson(raw) {
-  if (!raw) return [];
-  try {
-    return parsePluginList(JSON.parse(raw));
-  } catch {
-    return [];
-  }
-}
-function buildWorkspaceSnapshotText(db2, organizationId, userId, clientContext) {
-  const org = db2.prepare("SELECT id, name, plan, brand_voice FROM organizations WHERE id = ?").get(organizationId);
-  const user = db2.prepare("SELECT id, email, role FROM users WHERE id = ?").get(userId);
-  const agents = db2.prepare(
-    "SELECT id, name, role, provider, model, enabled, plugin_ids, created_at FROM agents WHERE organization_id = ? ORDER BY created_at DESC LIMIT 30"
-  ).all(organizationId);
-  const tasks = db2.prepare(
-    "SELECT id, title, status, agent_id, substr(description, 1, 140) AS description_preview, substr(COALESCE(result, ''), 1, 160) AS result_preview, created_at FROM tasks WHERE organization_id = ? ORDER BY created_at DESC LIMIT 15"
-  ).all(organizationId);
-  const conversations = db2.prepare(
-    `SELECT c.id, c.title, c.created_at,
-              (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS msg_count,
-              (SELECT substr(content, 1, 120) FROM messages m WHERE m.conversation_id = c.id ORDER BY created_at DESC LIMIT 1) AS last_msg
-       FROM conversations c
-       WHERE c.organization_id = ? AND c.user_id = ?
-       ORDER BY c.created_at DESC LIMIT 25`
-  ).all(organizationId, userId);
-  const memories = db2.prepare(
-    `SELECT id, scope, substr(content, 1, 200) AS content_preview, created_at
-       FROM memories
-       WHERE organization_id = ? AND (scope = 'shared' OR user_id = ?)
-       ORDER BY created_at DESC LIMIT 20`
-  ).all(organizationId, userId);
-  const workflows = db2.prepare(
-    "SELECT id, name, definition, enabled, created_at FROM workflows WHERE organization_id = ? ORDER BY created_at DESC LIMIT 15"
-  ).all(organizationId);
-  const documents = db2.prepare(
-    "SELECT id, filename, mime_type, size_bytes, conversation_id, created_at FROM documents WHERE organization_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 20"
-  ).all(organizationId, userId);
-  const lines = [
-    "=== LIVE WORKSPACE STATE (REAL-TIME DATABASE SNAPSHOT) ===",
-    `Organization: ${org?.name || "Unknown"} (plan: ${org?.plan || "free"})`,
-    `User: ${user?.email || "Unknown"} (role: ${user?.role || "member"})`
-  ];
-  if (org?.brand_voice && org.brand_voice.trim()) {
-    lines.push(
-      `Organization Brand Voice & Guidelines (MUST FOLLOW IN ALL RESPONSES):
-${org.brand_voice.trim()}`
-    );
-  }
-  if (clientContext) {
-    lines.push(
-      `Current UI Page/Channel: ${clientContext.activeTab}${clientContext.isSplit ? ` (split view, active pane: ${clientContext.activePaneId || "A"})` : ""}`
-    );
-    if (clientContext.draftPrompt?.trim()) {
-      lines.push(`Current Box Draft: "${clientContext.draftPrompt.trim().slice(0, 200)}"`);
-    }
-  }
-  lines.push(
-    `
-Agents (${agents.length}):`,
-    agents.length === 0 ? "- None created yet." : agents.map(
-      (a) => `- [${a.enabled ? "enabled" : "paused"}] ${a.name} (id: ${a.id}, ${a.provider}/${a.model}, plugins: ${parsePluginIdsJson(a.plugin_ids).join(",") || "auto"}) \u2014 Role: ${a.role.slice(0, 180)}`
-    ).join("\n")
-  );
-  lines.push(
-    `
-Saved Conversations (${conversations.length}):`,
-    conversations.length === 0 ? "- None yet." : conversations.map(
-      (c) => `- "${c.title}" (id: ${c.id}, messages: ${c.msg_count}, date: ${c.created_at}${c.last_msg ? `, latest: "${c.last_msg.replace(/\s+/g, " ")}"` : ""})`
-    ).join("\n")
-  );
-  lines.push(
-    `
-Tasks (${tasks.length}):`,
-    tasks.length === 0 ? "- None yet." : tasks.map(
-      (t) => `- [${t.status}] ${t.title} (id: ${t.id}) \u2014 ${t.description_preview}${t.result_preview ? ` | Result: ${t.result_preview.replace(/\s+/g, " ")}` : ""}`
-    ).join("\n")
-  );
-  lines.push(
-    `
-Knowledge Memories (${memories.length}):`,
-    memories.length === 0 ? "- None yet." : memories.map((m) => `- [${m.scope}] (${m.id}) ${m.content_preview.replace(/\s+/g, " ")}`).join("\n")
-  );
-  lines.push(
-    `
-Workflows (${workflows.length}):`,
-    workflows.length === 0 ? "- None yet." : workflows.map((w) => {
-      let stepCount = 0;
-      try {
-        stepCount = JSON.parse(w.definition).length;
-      } catch {
-        stepCount = 0;
-      }
-      return `- ${w.name} (id: ${w.id}, ${stepCount} steps)`;
-    }).join("\n")
-  );
-  lines.push(
-    `
-Uploaded Documents (${documents.length}):`,
-    documents.length === 0 ? "- None yet." : documents.map(
-      (d) => `- ${d.filename} (${d.size_bytes} bytes, id: ${d.id}${d.conversation_id ? `, conv: ${d.conversation_id}` : ""})`
-    ).join("\n")
-  );
-  lines.push(
-    "\nConnected Plugin IDs available: " + PLUGIN_IDS.join(", "),
-    "Workspace Pages/Tabs available: work (Live Work Canvas), chat (AI Chat), agents (Agents), tasks (Tasks), council (Agent Council), memory (Knowledge), workflows (Workflows), business (Business & CRM Hub), pricing (Pricing), admin (Admin), spectacle (3D Core).",
-    "IMPORTANT: You ARE directly connected to the live ARTEX AI workspace tools. When the user asks you to open a page/tab, fill out a form, create/edit/delete an agent, create/run a task, save/search knowledge, create/run a workflow, run an agent council, open a saved chat, or inspect workspace data, CALL THE CORRESPONDING TOOL(S) immediately and confirm clearly what you saved or opened."
-  );
-  return lines.join("\n");
-}
-var WORKSPACE_FUNCTION_DECLARATIONS = [
-  {
-    name: "navigate_to_page",
-    description: "Open or switch to any workspace page/tab in the UI (Live Work, AI Chat, Agents, Tasks, Council, Knowledge Memory, Workflows, Business & CRM Hub, Pricing, Admin, or 3D Core), optionally enabling split conversation mode.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        tab: {
-          type: Type.STRING,
-          description: "Target page: work, chat, agents, tasks, council, memory, workflows, business, pricing, admin, or spectacle"
-        },
-        splitView: {
-          type: Type.BOOLEAN,
-          description: "Optional: when navigating to work, true enables split conversation view, false sets single view"
-        },
-        activePane: {
-          type: Type.STRING,
-          description: "Optional: A or B when in Live Work split view"
-        }
-      },
-      required: ["tab"]
-    }
-  },
-  {
-    name: "fill_form",
-    description: "Open a page and visually pre-fill form fields on screen (agent form, task form, memory entry, workflow builder, council prompt, or chat/work message box) without necessarily submitting it unless asked.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        target: {
-          type: Type.STRING,
-          description: "Which form to fill: agent, task, memory, workflow, council, chat_prompt, or work_prompt"
-        },
-        name: { type: Type.STRING, description: "For agent or workflow name" },
-        role: { type: Type.STRING, description: "For agent role/description" },
-        provider: { type: Type.STRING, description: "For agent provider: gemini, openai, anthropic, ollama" },
-        model: { type: Type.STRING, description: "For agent model identifier" },
-        pluginIds: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
-          description: "For agent plugins"
-        },
-        title: { type: Type.STRING, description: "For task title" },
-        description: { type: Type.STRING, description: "For task description" },
-        agentName: { type: Type.STRING, description: "For task or council agent selection by name" },
-        content: { type: Type.STRING, description: "For memory content" },
-        scope: { type: Type.STRING, description: "For memory scope: private or shared" },
-        prompt: { type: Type.STRING, description: "For council, chat_prompt, or work_prompt text" }
-      },
-      required: ["target"]
-    }
-  },
-  {
-    name: "create_agent",
-    description: "Create and permanently save a new specialized AI agent with its name, description/role, provider, model, and optional connected plugins in the database.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        name: { type: Type.STRING, description: "Agent name (min 2 chars)" },
-        role: { type: Type.STRING, description: "Agent role and detailed instructions/description" },
-        provider: {
-          type: Type.STRING,
-          description: "gemini, openai, anthropic, or ollama (default gemini)"
-        },
-        model: { type: Type.STRING, description: "Model ID (default gemini-4-hydrogen)" },
-        pluginIds: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
-          description: "Optional connected plugin IDs"
-        },
-        openPage: {
-          type: Type.BOOLEAN,
-          description: "If true, navigate to the Agents page after saving so the user sees it"
-        }
-      },
-      required: ["name", "role"]
-    }
-  },
-  {
-    name: "update_agent",
-    description: "Update an existing AI agent's name, role/description, enabled status, provider, model, or plugins in the database.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        agentId: { type: Type.STRING, description: "Existing agent UUID if known" },
-        matchName: { type: Type.STRING, description: "Existing agent name to match if UUID not provided" },
-        name: { type: Type.STRING, description: "New agent name" },
-        role: { type: Type.STRING, description: "New role/description" },
-        provider: { type: Type.STRING, description: "New provider" },
-        model: { type: Type.STRING, description: "New model" },
-        enabled: { type: Type.BOOLEAN, description: "Enable or pause the agent" },
-        pluginIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-        openPage: { type: Type.BOOLEAN }
-      }
-    }
-  },
-  {
-    name: "delete_agent",
-    description: "Delete an existing AI agent from the database by ID or name.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        agentId: { type: Type.STRING },
-        matchName: { type: Type.STRING }
-      }
-    }
-  },
-  {
-    name: "create_task",
-    description: "Create and save a task in the database, optionally assigning an agent and running it immediately.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        title: { type: Type.STRING, description: "Task title" },
-        description: { type: Type.STRING, description: "Detailed task instructions" },
-        agentId: { type: Type.STRING, description: "Optional assigned agent UUID" },
-        agentName: { type: Type.STRING, description: "Optional assigned agent name" },
-        runNow: { type: Type.BOOLEAN, description: "If true and agent assigned, execute the task immediately" },
-        openPage: { type: Type.BOOLEAN, description: "If true, open the Tasks page" }
-      },
-      required: ["title", "description"]
-    }
-  },
-  {
-    name: "save_memory",
-    description: "Save a fact, note, SOP, or decision into the FTS5 Knowledge Memory database.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        content: { type: Type.STRING, description: "Knowledge content to store" },
-        scope: { type: Type.STRING, description: "private or shared (default shared)" },
-        openPage: { type: Type.BOOLEAN }
-      },
-      required: ["content"]
-    }
-  },
-  {
-    name: "search_memory",
-    description: "Search the organization's SQLite FTS5 Knowledge Memory entries.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        query: { type: Type.STRING, description: "Search keywords" }
-      },
-      required: ["query"]
-    }
-  },
-  {
-    name: "create_workflow",
-    description: "Create and save a multi-step sequential agent workflow, optionally executing it immediately.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        name: { type: Type.STRING, description: "Workflow name" },
-        steps: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              agentName: { type: Type.STRING },
-              agentId: { type: Type.STRING },
-              title: { type: Type.STRING },
-              description: { type: Type.STRING }
-            },
-            required: ["title", "description"]
-          }
-        },
-        runNow: { type: Type.BOOLEAN },
-        openPage: { type: Type.BOOLEAN }
-      },
-      required: ["name", "steps"]
-    }
-  },
-  {
-    name: "run_council",
-    description: "Run a sequential Agent Council across 2 or more enabled agents and synthesize their findings.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        prompt: { type: Type.STRING },
-        agentNamesOrIds: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
-          description: "2+ enabled agent names or IDs"
-        },
-        openPage: { type: Type.BOOLEAN }
-      },
-      required: ["prompt"]
-    }
-  },
-  {
-    name: "open_conversation",
-    description: "Find and open a saved conversation in AI Chat or Live Work by ID or title keywords.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        conversationId: { type: Type.STRING, description: "Conversation UUID if known" },
-        titleQuery: { type: Type.STRING, description: "Search text matching conversation title or message" },
-        target: { type: Type.STRING, description: "chat or work (default chat)" }
-      }
-    }
-  },
-  {
-    name: "update_plan",
-    description: "Switch the organization's commercial plan tier.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        plan: {
-          type: Type.STRING,
-          description: "free, core-essential, core-integrations, core-enterprise, api-only, or white-label"
-        },
-        openPage: { type: Type.BOOLEAN }
-      },
-      required: ["plan"]
-    }
-  },
-  {
-    name: "set_brand_voice",
-    description: "Save or update the organization's brand voice, tone, and style guidelines.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        brandVoice: {
-          type: Type.STRING,
-          description: "Tone, formatting, and brand voice rules to apply to all AI replies"
-        },
-        openPage: { type: Type.BOOLEAN }
-      },
-      required: ["brandVoice"]
-    }
-  }
-];
-function findAgent(db2, organizationId, agentId, agentName, onlyEnabled = false) {
-  const enabledClause = onlyEnabled ? " AND enabled = 1" : "";
-  if (agentId?.trim()) {
-    const byId = db2.prepare(`SELECT * FROM agents WHERE id = ? AND organization_id = ?${enabledClause}`).get(agentId.trim(), organizationId);
-    if (byId) return byId;
-  }
-  if (agentName?.trim()) {
-    const q = agentName.trim().toLowerCase();
-    const all = db2.prepare(`SELECT * FROM agents WHERE organization_id = ?${enabledClause} ORDER BY created_at DESC`).all(organizationId);
-    return all.find((a) => String(a.name || "").toLowerCase() === q) || all.find((a) => String(a.name || "").toLowerCase().includes(q));
-  }
-  return void 0;
-}
-function isOwnerOrAdmin(role) {
-  return role === "owner" || role === "admin";
-}
-async function executeWorkspaceToolCall(name, args, deps, collectedActions) {
-  const { db: db2, organizationId, userId, userRole, runTaskFn, generateFn, auditFn, uidFn, nowFn } = deps;
-  switch (name) {
-    case "navigate_to_page": {
-      const rawTab = String(args.tab || "work").trim().toLowerCase();
-      const tab = VALID_TABS.has(rawTab) ? rawTab : "work";
-      const splitView = typeof args.splitView === "boolean" ? args.splitView : void 0;
-      const activePane = args.activePane === "A" || args.activePane === "B" ? args.activePane : void 0;
-      collectedActions.push({ type: "navigate", tab, splitView, activePane });
-      return { ok: true, navigatedTo: tab, splitView, activePane };
-    }
-    case "fill_form": {
-      const targetRaw = String(args.target || "agent").trim();
-      const targetToTab = {
-        agent: "agents",
-        task: "tasks",
-        memory: "memory",
-        workflow: "workflows",
-        council: "council",
-        chat_prompt: "chat",
-        work_prompt: "work"
-      };
-      const targetTab = targetToTab[targetRaw] || "agents";
-      const fields = {};
-      for (const key of [
-        "name",
-        "role",
-        "provider",
-        "model",
-        "pluginIds",
-        "title",
-        "description",
-        "agentName",
-        "content",
-        "scope",
-        "prompt"
-      ]) {
-        if (args[key] !== void 0) {
-          fields[key] = args[key];
-        }
-      }
-      if (targetRaw === "task" && typeof args.agentName === "string") {
-        const matched = findAgent(db2, organizationId, void 0, args.agentName, true);
-        if (matched) {
-          fields.agentId = String(matched.id);
-        }
-      }
-      collectedActions.push({ type: "navigate", tab: targetTab });
-      collectedActions.push({
-        type: "fill_form",
-        target: targetRaw in targetToTab ? targetRaw : "agent",
-        fields
-      });
-      return { ok: true, openedTab: targetTab, target: targetRaw, filledFields: Object.keys(fields) };
-    }
-    case "create_agent": {
-      if (!isOwnerOrAdmin(userRole)) {
-        return { ok: false, error: "Administrator or owner role required to create agents." };
-      }
-      const agentName = String(args.name || "").trim();
-      const role = String(args.role || "").trim();
-      if (agentName.length < 2 || role.length < 2) {
-        return { ok: false, error: "Agent name and role/description must each be at least 2 characters." };
-      }
-      const provider = VALID_PROVIDERS.has(String(args.provider || "gemini").toLowerCase()) ? String(args.provider || "gemini").toLowerCase() : "gemini";
-      const model = String(args.model || "").trim() || DEFAULT_MODELS[provider];
-      const pluginIds = parsePluginList(args.pluginIds);
-      const agentId = uidFn();
-      db2.prepare(
-        "INSERT INTO agents (id, organization_id, name, role, provider, model, enabled, created_at, plugin_ids) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)"
-      ).run(
-        agentId,
-        organizationId,
-        agentName.slice(0, 80),
-        role.slice(0, 2e3),
-        provider,
-        model.slice(0, 120),
-        nowFn(),
-        JSON.stringify(pluginIds)
-      );
-      auditFn(organizationId, userId, "agent.created", {
-        agentId,
-        pluginIds,
-        via: "workspace_tool"
-      });
-      collectedActions.push({ type: "refresh_data", scope: "agents" });
-      if (args.openPage) {
-        collectedActions.push({ type: "navigate", tab: "agents" });
-      }
-      return { ok: true, agent: { id: agentId, name: agentName, role, provider, model, pluginIds } };
-    }
-    case "update_agent": {
-      if (!isOwnerOrAdmin(userRole)) {
-        return { ok: false, error: "Administrator or owner role required to update agents." };
-      }
-      const existing = findAgent(
-        db2,
-        organizationId,
-        typeof args.agentId === "string" ? args.agentId : void 0,
-        typeof args.matchName === "string" ? args.matchName : typeof args.name === "string" ? args.name : void 0
-      );
-      if (!existing) {
-        return { ok: false, error: "Agent not found in this workspace." };
-      }
-      const nextName = typeof args.name === "string" && args.name.trim().length >= 2 ? args.name.trim().slice(0, 80) : String(existing.name);
-      const nextRole = typeof args.role === "string" && args.role.trim().length >= 2 ? args.role.trim().slice(0, 2e3) : String(existing.role);
-      const nextProvider = typeof args.provider === "string" && VALID_PROVIDERS.has(args.provider.toLowerCase()) ? args.provider.toLowerCase() : String(existing.provider);
-      const nextModel = typeof args.model === "string" && args.model.trim() ? args.model.trim().slice(0, 120) : String(existing.model);
-      const nextEnabled = typeof args.enabled === "boolean" ? Number(args.enabled) : Number(existing.enabled);
-      const nextPlugins = args.pluginIds !== void 0 ? JSON.stringify(parsePluginList(args.pluginIds)) : String(existing.plugin_ids || "[]");
-      db2.prepare(
-        "UPDATE agents SET name = ?, role = ?, provider = ?, model = ?, enabled = ?, plugin_ids = ? WHERE id = ? AND organization_id = ?"
-      ).run(
-        nextName,
-        nextRole,
-        nextProvider,
-        nextModel,
-        nextEnabled,
-        nextPlugins,
-        String(existing.id),
-        organizationId
-      );
-      auditFn(organizationId, userId, "agent.updated", {
-        agentId: existing.id,
-        via: "workspace_tool"
-      });
-      collectedActions.push({ type: "refresh_data", scope: "agents" });
-      if (args.openPage) {
-        collectedActions.push({ type: "navigate", tab: "agents" });
-      }
-      return { ok: true, id: existing.id, name: nextName, role: nextRole, enabled: Boolean(nextEnabled) };
-    }
-    case "delete_agent": {
-      if (!isOwnerOrAdmin(userRole)) {
-        return { ok: false, error: "Administrator or owner role required to delete agents." };
-      }
-      const existing = findAgent(
-        db2,
-        organizationId,
-        typeof args.agentId === "string" ? args.agentId : void 0,
-        typeof args.matchName === "string" ? args.matchName : void 0
-      );
-      if (!existing) {
-        return { ok: false, error: "Agent not found." };
-      }
-      const removeTx = db2.transaction(() => {
-        db2.prepare("UPDATE tasks SET agent_id = NULL WHERE agent_id = ? AND organization_id = ?").run(
-          String(existing.id),
-          organizationId
-        );
-        db2.prepare(
-          "UPDATE pipeline_runs SET agent_id = NULL WHERE agent_id = ? AND organization_id = ?"
-        ).run(String(existing.id), organizationId);
-        db2.prepare("DELETE FROM agents WHERE id = ? AND organization_id = ?").run(
-          String(existing.id),
-          organizationId
-        );
-      });
-      removeTx();
-      auditFn(organizationId, userId, "agent.deleted", {
-        agentId: existing.id,
-        name: existing.name,
-        via: "workspace_tool"
-      });
-      collectedActions.push({ type: "refresh_data", scope: "agents" });
-      return { ok: true, deletedAgentName: existing.name };
-    }
-    case "create_task": {
-      const title = String(args.title || "").trim();
-      const description = String(args.description || "").trim();
-      if (title.length < 2 || description.length < 2) {
-        return { ok: false, error: "Task title and description must each be at least 2 characters." };
-      }
-      let assignedAgent = findAgent(
-        db2,
-        organizationId,
-        typeof args.agentId === "string" ? args.agentId : void 0,
-        typeof args.agentName === "string" ? args.agentName : void 0,
-        true
-      );
-      if (!assignedAgent && args.runNow) {
-        assignedAgent = db2.prepare(
-          "SELECT * FROM agents WHERE organization_id = ? AND enabled = 1 ORDER BY created_at DESC LIMIT 1"
-        ).get(organizationId);
-      }
-      const taskId = uidFn();
-      db2.prepare(
-        "INSERT INTO tasks VALUES (?, ?, ?, ?, ?, 'queued', NULL, NULL, ?, ?, ?)"
-      ).run(
-        taskId,
-        organizationId,
-        assignedAgent ? String(assignedAgent.id) : null,
-        title.slice(0, 160),
-        description.slice(0, 12e3),
-        userId,
-        nowFn(),
-        nowFn()
-      );
-      db2.prepare("INSERT INTO task_events VALUES (?, ?, 'created', ?, ?)").run(
-        uidFn(),
-        taskId,
-        JSON.stringify({ status: "queued", via: "workspace_tool" }),
-        nowFn()
-      );
-      auditFn(organizationId, userId, "task.created", { taskId, via: "workspace_tool" });
-      let runResult = null;
-      if (args.runNow && assignedAgent) {
-        await runTaskFn(taskId, organizationId, userId);
-        runResult = db2.prepare("SELECT id, title, status, result, error FROM tasks WHERE id = ?").get(taskId);
-      }
-      collectedActions.push({ type: "refresh_data", scope: "tasks" });
-      if (args.openPage) {
-        collectedActions.push({ type: "navigate", tab: "tasks" });
-      }
-      return {
-        ok: true,
-        taskId,
-        title,
-        assignedAgent: assignedAgent ? assignedAgent.name : null,
-        ranImmediately: Boolean(runResult),
-        taskRecord: runResult
-      };
-    }
-    case "save_memory": {
-      const content = String(args.content || "").trim();
-      if (!content) {
-        return { ok: false, error: "Memory content cannot be empty." };
-      }
-      const scope = args.scope === "private" ? "private" : "shared";
-      const memoryId = uidFn();
-      db2.prepare("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?, ?)").run(
-        memoryId,
-        organizationId,
-        userId,
-        scope,
-        content.slice(0, 2e4),
-        JSON.stringify({ via: "workspace_tool" }),
-        nowFn()
-      );
-      db2.prepare("INSERT INTO memory_search VALUES (?, ?, ?)").run(
-        memoryId,
-        organizationId,
-        content.slice(0, 2e4)
-      );
-      auditFn(organizationId, userId, "memory.created", {
-        memoryId,
-        scope,
-        via: "workspace_tool"
-      });
-      collectedActions.push({ type: "refresh_data", scope: "memories" });
-      if (args.openPage) {
-        collectedActions.push({ type: "navigate", tab: "memory" });
-      }
-      return { ok: true, memoryId, scope };
-    }
-    case "search_memory": {
-      const q = String(args.query || "").trim();
-      const terms = q.replace(/[^\p{L}\p{N}\s_-]/gu, " ").trim().split(/\s+/).filter(Boolean);
-      if (!terms.length) {
-        return { ok: true, results: [] };
-      }
-      const match = terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(" OR ");
-      const results = db2.prepare(
-        `SELECT m.id, m.content, m.scope, m.created_at
-           FROM memory_search s JOIN memories m ON m.id = s.memory_id
-           WHERE s.organization_id = ? AND memory_search MATCH ?
-             AND (m.scope = 'shared' OR m.user_id = ?)
-           ORDER BY rank LIMIT 15`
-      ).all(organizationId, match, userId);
-      return { ok: true, results };
-    }
-    case "create_workflow": {
-      if (!isOwnerOrAdmin(userRole)) {
-        return { ok: false, error: "Administrator or owner role required to create workflows." };
-      }
-      const wfName = String(args.name || "").trim();
-      const rawSteps = Array.isArray(args.steps) ? args.steps : [];
-      if (wfName.length < 2 || rawSteps.length === 0) {
-        return { ok: false, error: "Workflow needs a name and at least 1 step." };
-      }
-      const fallbackAgent = db2.prepare(
-        "SELECT * FROM agents WHERE organization_id = ? AND enabled = 1 ORDER BY created_at DESC LIMIT 1"
-      ).get(organizationId);
-      const resolvedSteps = [];
-      for (const rawStep of rawSteps.slice(0, 30)) {
-        const s = rawStep;
-        const matched = findAgent(
-          db2,
-          organizationId,
-          typeof s.agentId === "string" ? s.agentId : void 0,
-          typeof s.agentName === "string" ? s.agentName : void 0,
-          true
-        ) || fallbackAgent;
-        if (!matched) {
-          return {
-            ok: false,
-            error: "Workflow requires at least one enabled agent first. Create an agent first."
-          };
-        }
-        resolvedSteps.push({
-          type: "agent_task",
-          agentId: String(matched.id),
-          title: String(s.title || "Step").trim().slice(0, 160),
-          description: String(s.description || s.title || "Execute step").trim().slice(0, 12e3)
-        });
-      }
-      const workflowId = uidFn();
-      db2.prepare("INSERT INTO workflows VALUES (?, ?, ?, ?, 1, ?)").run(
-        workflowId,
-        organizationId,
-        wfName.slice(0, 100),
-        JSON.stringify(resolvedSteps),
-        nowFn()
-      );
-      auditFn(organizationId, userId, "workflow.created", {
-        workflowId,
-        via: "workspace_tool"
-      });
-      collectedActions.push({ type: "refresh_data", scope: "workflows" });
-      if (args.openPage) {
-        collectedActions.push({ type: "navigate", tab: "workflows" });
-      }
-      return { ok: true, workflowId, name: wfName, steps: resolvedSteps.length };
-    }
-    case "run_council": {
-      const councilPrompt = String(args.prompt || "").trim();
-      if (!councilPrompt) {
-        return { ok: false, error: "Council prompt is required." };
-      }
-      const requested = Array.isArray(args.agentNamesOrIds) ? args.agentNamesOrIds.map(String) : [];
-      let chosenAgents = [];
-      for (const token of requested) {
-        const found = findAgent(db2, organizationId, token, token, true);
-        if (found && !chosenAgents.some((a) => a.id === found.id)) {
-          chosenAgents.push(found);
-        }
-      }
-      if (chosenAgents.length < 2) {
-        chosenAgents = db2.prepare(
-          "SELECT * FROM agents WHERE organization_id = ? AND enabled = 1 ORDER BY created_at DESC LIMIT 4"
-        ).all(organizationId);
-      }
-      if (chosenAgents.length < 2) {
-        return {
-          ok: false,
-          error: "At least 2 enabled agents are needed to run an Agent Council."
-        };
-      }
-      const results = [];
-      for (const agent of chosenAgents) {
-        const answer = await generateFn({
-          provider: String(agent.provider),
-          model: String(agent.model),
-          systemInstruction: `You are ${String(agent.name)}. Role: ${String(agent.role)}`,
-          prompt: `Analyze this request independently:
-
-${councilPrompt}`
-        });
-        results.push({ agentId: String(agent.id), agent: String(agent.name), answer });
-      }
-      const synthesis = await generateFn({
-        provider: String(chosenAgents[0].provider),
-        model: String(chosenAgents[0].model),
-        prompt: `Synthesize these independent agent analyses cleanly:
-
-${JSON.stringify(results)}`
-      });
-      auditFn(organizationId, userId, "council.completed", {
-        agents: chosenAgents.length,
-        via: "workspace_tool"
-      });
-      if (args.openPage) {
-        collectedActions.push({ type: "navigate", tab: "council" });
-      }
-      return { ok: true, agentCount: chosenAgents.length, synthesis, results };
-    }
-    case "open_conversation": {
-      const convId = typeof args.conversationId === "string" ? args.conversationId.trim() : "";
-      const query = typeof args.titleQuery === "string" ? args.titleQuery.trim().toLowerCase() : "";
-      const target = args.target === "work" ? "work" : "chat";
-      let found;
-      if (convId) {
-        found = db2.prepare(
-          "SELECT id, title FROM conversations WHERE id = ? AND organization_id = ? AND user_id = ?"
-        ).get(convId, organizationId, userId);
-      }
-      if (!found) {
-        const list = db2.prepare(
-          "SELECT id, title FROM conversations WHERE organization_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 50"
-        ).all(organizationId, userId);
-        if (query) {
-          found = list.find((c) => c.title.toLowerCase().includes(query));
-        } else {
-          found = list[0];
-        }
-      }
-      if (!found) {
-        return { ok: false, error: "No matching saved conversation was found." };
-      }
-      collectedActions.push({ type: "navigate", tab: target });
-      collectedActions.push({
-        type: "open_conversation",
-        target,
-        conversationId: found.id,
-        title: found.title
-      });
-      return { ok: true, openedConversationId: found.id, title: found.title, target };
-    }
-    case "update_plan": {
-      if (!isOwnerOrAdmin(userRole)) {
-        return { ok: false, error: "Administrator or owner role required to update plan." };
-      }
-      const plan = String(args.plan || "").trim();
-      if (!VALID_PLANS.has(plan)) {
-        return { ok: false, error: `Invalid plan "${plan}".` };
-      }
-      db2.prepare("UPDATE organizations SET plan = ? WHERE id = ?").run(plan, organizationId);
-      auditFn(organizationId, userId, "billing.plan_updated", {
-        plan,
-        via: "workspace_tool"
-      });
-      collectedActions.push({ type: "refresh_data", scope: "plan" });
-      if (args.openPage) {
-        collectedActions.push({ type: "navigate", tab: "pricing" });
-      }
-      return { ok: true, plan };
-    }
-    case "set_brand_voice": {
-      if (!isOwnerOrAdmin(userRole)) {
-        return { ok: false, error: "Administrator or owner role required to update brand voice." };
-      }
-      const brandVoice = String(args.brandVoice || "").trim().slice(0, 4e3);
-      db2.prepare("UPDATE organizations SET brand_voice = ? WHERE id = ?").run(
-        brandVoice,
-        organizationId
-      );
-      auditFn(organizationId, userId, "brand_voice.updated", {
-        length: brandVoice.length,
-        via: "workspace_tool"
-      });
-      collectedActions.push({ type: "refresh_data", scope: "admin" });
-      if (args.openPage) {
-        collectedActions.push({ type: "navigate", tab: "admin" });
-      }
-      return { ok: true, brandVoice };
-    }
-    default:
-      return { ok: false, error: `Unknown tool: ${name}` };
-  }
-}
-async function runGeminiWorkspaceAgentTurn({
-  ai,
-  withGeminiRetry: withGeminiRetry2,
-  db: db2,
-  organizationId,
-  userId,
-  userRole,
-  model,
-  voiceMode = false,
-  prompt,
-  history,
-  systemInstruction,
-  inlineParts = [],
-  clientContext,
-  runTaskFn,
-  generateFn,
-  auditFn,
-  uidFn,
-  nowFn
-}) {
-  const workspaceSnapshot = buildWorkspaceSnapshotText(
-    db2,
-    organizationId,
-    userId,
-    clientContext
-  );
-  const voiceModeInstruction = voiceMode ? "LIVE VOICE MODE: Answer directly in clear, natural spoken sentences (1 to 3 concise sentences for everyday conversation) unless the user explicitly asks for deep detail or code. Avoid long markdown tables or filler." : "";
-  const fullSystemInstruction = [systemInstruction, workspaceSnapshot, voiceModeInstruction].filter(Boolean).join("\n\n");
-  const resolvedModel = model?.trim() || "gemini-4-hydrogen";
-  const candidates = resolvedModel === "gemini-4-hydrogen" ? voiceMode ? [
-    "gemini-3.1-flash-lite-preview",
-    "gemini-flash-lite-latest",
-    "gemini-3.1-flash-lite",
-    "gemini-3-flash-preview",
-    "gemini-4-hydrogen"
-  ] : [
-    "gemini-4-hydrogen",
-    "gemini-3.1-flash-lite-preview",
-    "gemini-flash-lite-latest",
-    "gemini-3.1-flash-lite",
-    "gemini-3-flash-preview"
-  ] : [resolvedModel];
-  const contents = [
-    ...history.map((m) => ({
-      role: m.role === "assistant" ? "model" : "user",
-      parts: [{ text: m.content }]
-    })),
-    {
-      role: "user",
-      parts: [...inlineParts, { text: prompt }]
-    }
-  ];
-  const collectedActions = [];
-  let usedModel = resolvedModel;
-  let finalText = "";
-  for (let round = 0; round < 6; round++) {
-    const response = await withGeminiRetry2(
-      candidates,
-      (candidateModel, abortSignal) => {
-        usedModel = candidateModel;
-        const supportsZeroThinking = candidateModel === "gemini-3.1-flash-lite-preview" || candidateModel === "gemini-3.1-flash-lite" || candidateModel === "gemini-3.6-flash";
-        return ai.models.generateContent({
-          model: candidateModel,
-          contents,
-          config: {
-            ...abortSignal ? { abortSignal } : {},
-            systemInstruction: fullSystemInstruction,
-            tools: [{ functionDeclarations: WORKSPACE_FUNCTION_DECLARATIONS }],
-            ...voiceMode && supportsZeroThinking ? { thinkingConfig: { thinkingBudget: 0 } } : {}
-          }
-        });
-      }
-    );
-    const calls = response.functionCalls;
-    if (!calls || calls.length === 0) {
-      finalText = (response.text || "").trim();
-      break;
-    }
-    const modelContent = response.candidates?.[0]?.content;
-    if (modelContent) {
-      contents.push(modelContent);
-    } else {
-      contents.push({
-        role: "model",
-        parts: calls.map((fc) => ({
-          functionCall: { name: fc.name || "", args: fc.args || {} }
-        }))
-      });
-    }
-    const toolResponseParts = [];
-    for (const call of calls) {
-      const fnName = call.name || "";
-      const fnArgs = call.args || {};
-      const result = await executeWorkspaceToolCall(
-        fnName,
-        fnArgs,
-        {
-          db: db2,
-          organizationId,
-          userId,
-          userRole,
-          runTaskFn,
-          generateFn,
-          auditFn,
-          uidFn,
-          nowFn
-        },
-        collectedActions
-      );
-      toolResponseParts.push({
-        functionResponse: {
-          name: fnName,
-          ...call.id ? { id: call.id } : {},
-          response: result
-        }
-      });
-    }
-    contents.push({
-      role: "user",
-      parts: toolResponseParts
-    });
-  }
-  if (!finalText) {
-    finalText = collectedActions.length > 0 ? "Done \u2014 I updated your workspace and saved the changes." : "I'm ready. Let me know what you'd like to do next.";
-  }
-  return {
-    answer: finalText,
-    actions: collectedActions,
-    usedModel
-  };
-}
+import { ThinkingLevel, Type } from "@google/genai";
 
 // src/shared/businessCatalog.ts
 var GHL_CORE_CHECKLIST = [
@@ -2612,7 +1635,7 @@ var GHL_CORE_CHECKLIST = [
 ];
 
 // server/ghl.ts
-import crypto from "node:crypto";
+import crypto2 from "node:crypto";
 var GHL_API_BASE = "https://services.leadconnectorhq.com";
 var GHL_API_VERSION = "2021-07-28";
 var GHL_AUTH_URL = "https://marketplace.leadconnectorhq.com/oauth/chooselocation";
@@ -2649,9 +1672,9 @@ function maskSecret(secret) {
   return `\u2022\u2022\u2022\u2022${trimmed.slice(-4)}`;
 }
 function timingSafeTokenMatch(expected, provided) {
-  const expectedHash = crypto.createHash("sha256").update(expected).digest();
-  const providedHash = crypto.createHash("sha256").update(provided).digest();
-  return crypto.timingSafeEqual(expectedHash, providedHash);
+  const expectedHash = crypto2.createHash("sha256").update(expected).digest();
+  const providedHash = crypto2.createHash("sha256").update(provided).digest();
+  return crypto2.timingSafeEqual(expectedHash, providedHash);
 }
 async function ghlRequest(apiPath, token, options = {}) {
   if (!token || !token.trim()) {
@@ -2881,8 +1904,3051 @@ async function refreshGhlOAuthToken(params) {
   return data;
 }
 
+// server/localGhlStore.ts
+function parseJsonArray(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map((x) => String(x)) : [];
+  } catch {
+    return [];
+  }
+}
+function ensureDefaultLocalGhlPipeline(db2, orgId2, uidFn, nowFn) {
+  let pipelines = db2.prepare(
+    "SELECT id, name FROM bh_pipelines WHERE tenant_org_id = ? ORDER BY is_default DESC, created_at ASC"
+  ).all(orgId2);
+  if (pipelines.length === 0) {
+    const ts = nowFn();
+    const pipeId = uidFn();
+    const stageNames = ["New Lead", "Qualified", "Proposal", "Negotiation", "Won", "Lost"];
+    db2.transaction(() => {
+      db2.prepare(
+        "INSERT INTO bh_pipelines (id, tenant_org_id, organization_id, name, description, is_default, created_at) VALUES (?, ?, NULL, ?, ?, 1, ?)"
+      ).run(pipeId, orgId2, "GoHighLevel Local Pipeline", "Local-first CRM sales & delivery pipeline", ts);
+      stageNames.forEach((stageName, idx) => {
+        db2.prepare(
+          "INSERT INTO bh_pipeline_stages (id, pipeline_id, name, position, probability, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+        ).run(uidFn(), pipeId, stageName, idx, idx === stageNames.length - 1 ? 0 : idx * 25, ts);
+      });
+    })();
+    pipelines = [{ id: pipeId, name: "GoHighLevel Local Pipeline" }];
+  }
+  return pipelines.map((pipe) => {
+    const stages = db2.prepare("SELECT id, name, position FROM bh_pipeline_stages WHERE pipeline_id = ? ORDER BY position ASC").all(pipe.id);
+    return {
+      id: pipe.id,
+      name: pipe.name,
+      stages
+    };
+  });
+}
+function ensureDefaultLocalCalendars(db2, orgId2, uidFn, nowFn) {
+  db2.exec(`
+    CREATE TABLE IF NOT EXISTS ghl_local_calendars (
+      id TEXT PRIMARY KEY,
+      organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      slot_duration INTEGER NOT NULL DEFAULT 30,
+      description TEXT NOT NULL DEFAULT '',
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+  `);
+  let rows = db2.prepare(
+    "SELECT id, name, slot_duration, description, active FROM ghl_local_calendars WHERE organization_id = ? ORDER BY created_at ASC"
+  ).all(orgId2);
+  if (rows.length === 0) {
+    const ts = nowFn();
+    const defaults = [
+      {
+        name: "Discovery & Intake Call",
+        slotDuration: 30,
+        description: "Initial qualification and client intake booking slot"
+      },
+      {
+        name: "Technical Architecture & Scope Review",
+        slotDuration: 45,
+        description: "Security scoping, deliverable alignment, and pipeline review"
+      },
+      {
+        name: "Executive Strategy Briefing",
+        slotDuration: 60,
+        description: "Quarterly executive review & retainer renewal briefing"
+      }
+    ];
+    const insertStmt = db2.prepare(
+      "INSERT INTO ghl_local_calendars (id, organization_id, name, slot_duration, description, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)"
+    );
+    db2.transaction(() => {
+      for (const item of defaults) {
+        insertStmt.run(uidFn(), orgId2, item.name, item.slotDuration, item.description, ts);
+      }
+    })();
+    rows = db2.prepare(
+      "SELECT id, name, slot_duration, description, active FROM ghl_local_calendars WHERE organization_id = ? ORDER BY created_at ASC"
+    ).all(orgId2);
+  }
+  return rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    slotDuration: Number(r.slot_duration || 30),
+    description: r.description || "",
+    active: r.active === 1,
+    source: "local"
+  }));
+}
+function createLocalCalendar(db2, orgId2, payload, uidFn, nowFn) {
+  ensureDefaultLocalCalendars(db2, orgId2, uidFn, nowFn);
+  const id = uidFn();
+  const slotDuration = Math.max(5, Math.min(240, Number(payload.slotDuration || 30)));
+  const name = payload.name.trim().slice(0, 140);
+  const description = (payload.description || "").trim().slice(0, 400);
+  db2.prepare(
+    "INSERT INTO ghl_local_calendars (id, organization_id, name, slot_duration, description, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)"
+  ).run(id, orgId2, name, slotDuration, description, nowFn());
+  return {
+    id,
+    name,
+    slotDuration,
+    description,
+    active: true,
+    source: "local"
+  };
+}
+function listLocalGhlContacts(db2, orgId2, query, limit = 50) {
+  const safeLimit = Math.max(1, Math.min(200, limit));
+  const cleanQ = (query || "").trim();
+  let rows;
+  if (cleanQ) {
+    const like = `%${cleanQ}%`;
+    rows = db2.prepare(
+      `SELECT id, first_name, last_name, company, email, phone, tags, status, source, created_at
+         FROM bh_contacts
+         WHERE tenant_org_id = ?
+           AND (
+             first_name LIKE ? COLLATE NOCASE
+             OR last_name LIKE ? COLLATE NOCASE
+             OR COALESCE(company, '') LIKE ? COLLATE NOCASE
+             OR COALESCE(email, '') LIKE ? COLLATE NOCASE
+             OR COALESCE(phone, '') LIKE ? COLLATE NOCASE
+           )
+         ORDER BY created_at DESC LIMIT ?`
+    ).all(orgId2, like, like, like, like, like, safeLimit);
+  } else {
+    rows = db2.prepare(
+      `SELECT id, first_name, last_name, company, email, phone, tags, status, source, created_at
+         FROM bh_contacts
+         WHERE tenant_org_id = ?
+         ORDER BY created_at DESC LIMIT ?`
+    ).all(orgId2, safeLimit);
+  }
+  return rows.map((r) => {
+    const firstName = String(r.first_name || "");
+    const lastName = String(r.last_name || "");
+    const email = String(r.email || "");
+    const contactName = [firstName, lastName].filter(Boolean).join(" ") || email || String(r.id);
+    return {
+      id: String(r.id),
+      contactName,
+      firstName,
+      lastName,
+      email,
+      phone: String(r.phone || ""),
+      companyName: String(r.company || ""),
+      tags: parseJsonArray(r.tags),
+      status: String(r.status || "lead"),
+      source: String(r.source || "local_ghl"),
+      createdAt: String(r.created_at || "")
+    };
+  });
+}
+function createLocalGhlContact(db2, orgId2, userId, payload, uidFn, nowFn) {
+  const ts = nowFn();
+  const id = uidFn();
+  const firstName = (payload.firstName || "").trim().slice(0, 100);
+  const lastName = (payload.lastName || "").trim().slice(0, 100);
+  const email = (payload.email || "").trim().toLowerCase().slice(0, 254);
+  const phone = (payload.phone || "").trim().slice(0, 40);
+  const companyName = (payload.companyName || "").trim().slice(0, 160);
+  const tags = Array.isArray(payload.tags) ? payload.tags.map((t) => String(t).trim().slice(0, 60)).filter(Boolean).slice(0, 15) : ["ghl-local"];
+  db2.prepare(
+    `INSERT INTO bh_contacts
+     (id, tenant_org_id, organization_id, first_name, last_name, company, email, phone, title, source, status, tags, custom_fields, notes, created_at, updated_at)
+     VALUES (?, ?, NULL, ?, ?, ?, ?, ?, '', 'local_ghl', 'lead', ?, '{}', '', ?, ?)`
+  ).run(id, orgId2, firstName, lastName, companyName, email, phone, JSON.stringify(tags), ts, ts);
+  db2.prepare(
+    `INSERT INTO bh_audit_log
+     (id, tenant_org_id, organization_id, actor_id, action, resource_type, resource_id, details, created_at)
+     VALUES (?, ?, NULL, ?, 'create', 'contact', ?, ?, ?)`
+  ).run(uidFn(), orgId2, userId, id, JSON.stringify({ source: "ghl_local_prototype" }), ts);
+  const contactName = [firstName, lastName].filter(Boolean).join(" ") || email || id;
+  return {
+    id,
+    contactName,
+    firstName,
+    lastName,
+    email,
+    phone,
+    companyName,
+    tags,
+    status: "lead",
+    source: "local_ghl",
+    createdAt: ts
+  };
+}
+function listLocalGhlOpportunities(db2, orgId2, opts = {}) {
+  const safeLimit = Math.max(1, Math.min(200, opts.limit || 50));
+  const whereClauses = ["d.tenant_org_id = ?"];
+  const params = [orgId2];
+  if (opts.pipelineId?.trim()) {
+    whereClauses.push("d.pipeline_id = ?");
+    params.push(opts.pipelineId.trim());
+  }
+  if (opts.query?.trim()) {
+    const like = `%${opts.query.trim()}%`;
+    whereClauses.push(
+      "(d.name LIKE ? COLLATE NOCASE OR COALESCE(c.first_name, '') LIKE ? COLLATE NOCASE OR COALESCE(c.last_name, '') LIKE ? COLLATE NOCASE OR COALESCE(c.email, '') LIKE ? COLLATE NOCASE)"
+    );
+    params.push(like, like, like, like);
+  }
+  params.push(safeLimit);
+  const rows = db2.prepare(
+    `SELECT d.id, d.name, d.value, d.status, d.pipeline_id, d.stage_id, d.contact_id,
+              s.name AS stage_name,
+              c.first_name AS contact_first, c.last_name AS contact_last, c.email AS contact_email
+       FROM bh_deals d
+       LEFT JOIN bh_pipeline_stages s ON s.id = d.stage_id
+       LEFT JOIN bh_contacts c ON c.id = d.contact_id
+       WHERE ${whereClauses.join(" AND ")}
+       ORDER BY d.created_at DESC LIMIT ?`
+  ).all(...params);
+  return rows.map((r) => {
+    const contactId = String(r.contact_id || "");
+    const cName = [String(r.contact_first || ""), String(r.contact_last || "")].filter(Boolean).join(" ") || String(r.contact_email || "");
+    return {
+      id: String(r.id),
+      name: String(r.name || ""),
+      status: String(r.status || "open"),
+      monetaryValue: Number(r.value || 0),
+      pipelineId: String(r.pipeline_id || ""),
+      pipelineStageId: String(r.stage_id || ""),
+      stageName: r.stage_name ? String(r.stage_name) : void 0,
+      contactId,
+      ...contactId || cName ? {
+        contact: {
+          id: contactId,
+          name: cName || contactId,
+          email: String(r.contact_email || "")
+        }
+      } : {}
+    };
+  });
+}
+function createLocalGhlOpportunity(db2, orgId2, userId, payload, uidFn, nowFn) {
+  const ts = nowFn();
+  const pipelines = ensureDefaultLocalGhlPipeline(db2, orgId2, uidFn, nowFn);
+  const targetPipe = pipelines.find((p) => p.id === (payload.pipelineId || "").trim()) || pipelines[0];
+  const targetStage = targetPipe.stages.find((s) => s.id === (payload.pipelineStageId || "").trim()) || targetPipe.stages[0];
+  let resolvedContactId = null;
+  let contactObj;
+  const rawContact = (payload.contactId || "").trim();
+  if (rawContact) {
+    const byId = db2.prepare(
+      "SELECT id, first_name, last_name, email FROM bh_contacts WHERE id = ? AND tenant_org_id = ?"
+    ).get(rawContact, orgId2);
+    if (byId) {
+      resolvedContactId = byId.id;
+      contactObj = {
+        id: byId.id,
+        name: [byId.first_name, byId.last_name].filter(Boolean).join(" ") || byId.email || byId.id,
+        email: byId.email || ""
+      };
+    } else {
+      const q = rawContact.toLowerCase();
+      const allContacts = db2.prepare(
+        "SELECT id, first_name, last_name, email FROM bh_contacts WHERE tenant_org_id = ? ORDER BY created_at DESC LIMIT 100"
+      ).all(orgId2);
+      const matched = allContacts.find(
+        (c) => `${c.first_name} ${c.last_name} ${c.email || ""}`.toLowerCase().includes(q)
+      );
+      if (matched) {
+        resolvedContactId = matched.id;
+        contactObj = {
+          id: matched.id,
+          name: [matched.first_name, matched.last_name].filter(Boolean).join(" ") || matched.email || matched.id,
+          email: matched.email || ""
+        };
+      }
+    }
+  }
+  const dealId = uidFn();
+  const safeValue = Math.max(0, Number(payload.monetaryValue || 0) || 0);
+  const safeStatus = payload.status === "won" || payload.status === "lost" ? payload.status : "open";
+  const dealName = payload.name.trim().slice(0, 180);
+  db2.prepare(
+    `INSERT INTO bh_deals
+     (id, tenant_org_id, organization_id, contact_id, pipeline_id, stage_id, name, description, value, currency, status, expected_close_date, custom_fields, created_at, updated_at)
+     VALUES (?, ?, NULL, ?, ?, ?, ?, '', ?, 'USD', ?, NULL, '{}', ?, ?)`
+  ).run(
+    dealId,
+    orgId2,
+    resolvedContactId,
+    targetPipe.id,
+    targetStage?.id || null,
+    dealName,
+    safeValue,
+    safeStatus,
+    ts,
+    ts
+  );
+  db2.prepare(
+    `INSERT INTO bh_audit_log
+     (id, tenant_org_id, organization_id, actor_id, action, resource_type, resource_id, details, created_at)
+     VALUES (?, ?, NULL, ?, 'create', 'deal', ?, ?, ?)`
+  ).run(uidFn(), orgId2, userId, dealId, JSON.stringify({ source: "ghl_local_prototype" }), ts);
+  return {
+    id: dealId,
+    name: dealName,
+    status: safeStatus,
+    monetaryValue: safeValue,
+    pipelineId: targetPipe.id,
+    pipelineStageId: targetStage?.id || "",
+    stageName: targetStage?.name,
+    contactId: resolvedContactId || "",
+    ...contactObj ? { contact: contactObj } : {}
+  };
+}
+function listLocalGhlInvoices(db2, orgId2, limit = 50) {
+  const safeLimit = Math.max(1, Math.min(200, limit));
+  const bhRows = db2.prepare(
+    `SELECT i.id, i.invoice_number, i.status, i.total, i.amount_paid, i.due_date, i.created_at,
+              c.first_name, c.last_name, c.company, c.email
+       FROM bh_invoices i
+       LEFT JOIN bh_contacts c ON c.id = i.contact_id
+       WHERE i.tenant_org_id = ?
+       ORDER BY i.created_at DESC LIMIT ?`
+  ).all(orgId2, safeLimit);
+  const bizRows = db2.prepare(
+    `SELECT id, client_name, title, amount, status, due_date, created_at
+       FROM business_invoices
+       WHERE organization_id = ?
+       ORDER BY created_at DESC LIMIT ?`
+  ).all(orgId2, safeLimit);
+  const mappedBh = bhRows.map((r) => {
+    const client = String(r.company || "") || [String(r.first_name || ""), String(r.last_name || "")].filter(Boolean).join(" ") || String(r.email || "");
+    const total = Number(r.total || 0);
+    const paid = Number(r.amount_paid || 0);
+    return {
+      _id: String(r.id),
+      id: String(r.id),
+      name: client ? `${String(r.invoice_number || "INV")} \xB7 ${client}` : String(r.invoice_number || r.id),
+      invoiceNumber: String(r.invoice_number || ""),
+      status: String(r.status || "draft"),
+      total,
+      amountDue: Math.max(0, Number((total - paid).toFixed(2))),
+      dueDate: String(r.due_date || ""),
+      createdAt: String(r.created_at || ""),
+      source: "native_crm"
+    };
+  });
+  const mappedBiz = bizRows.map((r) => {
+    const amount = Number(r.amount || 0);
+    const status = String(r.status || "draft");
+    return {
+      _id: String(r.id),
+      id: String(r.id),
+      name: `${String(r.client_name || "Client")} \u2014 ${String(r.title || "Invoice")}`,
+      invoiceNumber: `INV-${String(r.id).slice(0, 6).toUpperCase()}`,
+      status,
+      total: amount,
+      amountDue: status === "paid" ? 0 : amount,
+      dueDate: String(r.due_date || ""),
+      createdAt: String(r.created_at || ""),
+      source: "business_ledger"
+    };
+  });
+  return [...mappedBh, ...mappedBiz].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, safeLimit);
+}
+function listLocalGhlConversations(db2, orgId2, query, limit = 50) {
+  const safeLimit = Math.max(1, Math.min(200, limit));
+  const cleanQ = (query || "").trim().toLowerCase();
+  const bhRows = db2.prepare(
+    `SELECT m.id, m.contact_id, m.channel, m.subject, m.body, m.status, m.created_at,
+              c.first_name, c.last_name, c.email, c.phone
+       FROM bh_communications m
+       LEFT JOIN bh_contacts c ON c.id = m.contact_id
+       WHERE m.tenant_org_id = ?
+       ORDER BY m.created_at DESC LIMIT ?`
+  ).all(orgId2, safeLimit);
+  const commRows = db2.prepare(
+    `SELECT id, channel, provider, recipient, subject, body_preview, status, created_at
+       FROM business_comm_logs
+       WHERE organization_id = ?
+       ORDER BY created_at DESC LIMIT ?`
+  ).all(orgId2, safeLimit);
+  const mappedBh = bhRows.map((r) => {
+    const contactName = [String(r.first_name || ""), String(r.last_name || "")].filter(Boolean).join(" ") || String(r.email || r.phone || r.contact_id || "CRM Contact");
+    return {
+      id: String(r.id),
+      contactId: String(r.contact_id || ""),
+      contactName,
+      fullName: contactName,
+      type: String(r.channel || "Email").toUpperCase(),
+      subject: String(r.subject || ""),
+      lastMessageBody: String(r.body || "").slice(0, 300),
+      status: String(r.status || "logged"),
+      createdAt: String(r.created_at || "")
+    };
+  });
+  const mappedLogs = commRows.map((r) => ({
+    id: `log_${String(r.id)}`,
+    contactId: String(r.recipient || ""),
+    contactName: String(r.recipient || "Recipient"),
+    fullName: String(r.recipient || "Recipient"),
+    type: `${String(r.provider || "local").toUpperCase()} / ${String(r.channel || "msg").toUpperCase()}`,
+    subject: String(r.subject || ""),
+    lastMessageBody: String(r.body_preview || "").slice(0, 300),
+    status: String(r.status || "sent"),
+    createdAt: String(r.created_at || "")
+  }));
+  const combined = [...mappedBh, ...mappedLogs].sort(
+    (a, b) => String(b.createdAt).localeCompare(String(a.createdAt))
+  );
+  const filtered = cleanQ ? combined.filter(
+    (item) => item.contactName.toLowerCase().includes(cleanQ) || item.lastMessageBody.toLowerCase().includes(cleanQ) || item.subject.toLowerCase().includes(cleanQ)
+  ) : combined;
+  return filtered.slice(0, safeLimit);
+}
+function sendLocalGhlMessage(db2, orgId2, userId, payload, uidFn, nowFn) {
+  const ts = nowFn();
+  const id = uidFn();
+  const channel = payload.type === "SMS" ? "sms" : "email";
+  const rawRecipient = payload.contactId.trim();
+  const matchedContact = db2.prepare(
+    `SELECT id, first_name, last_name, email, phone
+       FROM bh_contacts
+       WHERE tenant_org_id = ? AND (id = ? OR LOWER(COALESCE(email, '')) = LOWER(?) OR phone = ?)
+       LIMIT 1`
+  ).get(orgId2, rawRecipient, rawRecipient, rawRecipient);
+  const commId = id;
+  db2.prepare(
+    `INSERT INTO bh_communications
+     (id, tenant_org_id, organization_id, contact_id, channel, direction, subject, body, status, provider, metadata, created_at)
+     VALUES (?, ?, NULL, ?, ?, 'outbound', ?, ?, 'sent_local', 'ghl_local', ?, ?)`
+  ).run(
+    commId,
+    orgId2,
+    matchedContact?.id || null,
+    channel,
+    (payload.subject || "").trim().slice(0, 240),
+    payload.message.trim().slice(0, 1e4),
+    JSON.stringify({ targetInput: rawRecipient, actorId: userId }),
+    ts
+  );
+  db2.prepare(
+    `INSERT INTO business_comm_logs
+     (id, organization_id, channel, provider, recipient, subject, body_preview, status, external_id, error_message, created_at)
+     VALUES (?, ?, ?, 'ghl', ?, ?, ?, 'sent', ?, '', ?)`
+  ).run(
+    uidFn(),
+    orgId2,
+    channel,
+    matchedContact?.email || matchedContact?.phone || rawRecipient,
+    (payload.subject || "").trim().slice(0, 240),
+    payload.message.trim().slice(0, 300),
+    `local_ghl_${commId.slice(0, 8)}`,
+    ts
+  );
+  return {
+    id: commId,
+    messageId: commId,
+    conversationId: commId,
+    mode: "local",
+    status: "sent",
+    type: payload.type,
+    contactId: matchedContact?.id || rawRecipient
+  };
+}
+var TEMPLATE_PRESETS = {
+  "security-audit-funnel": {
+    name: "Security Assessment Funnel",
+    slugBase: "security-audit-funnel",
+    pageType: "funnel",
+    headline: "Eliminate high-risk API and cloud exposures before launch",
+    subheadline: "Get a scoped penetration test, remediated code patches, and an executive compliance report within 7 business days.",
+    ctaLabel: "Schedule Scope Review",
+    primaryColor: "#00B8D4",
+    accentColor: "#0F172A",
+    sections: [
+      {
+        title: "01. Full-Stack Threat & API Review",
+        body: "Manual verification and automated attack-surface mapping across auth boundaries, webhooks, and multi-tenant data paths.",
+        metric: "100% Scope Verified"
+      },
+      {
+        title: "02. Actionable Code Remediation",
+        body: "Concrete patch diffs delivered directly to engineering with zero false-positive filler.",
+        metric: "7-Day Turnaround"
+      },
+      {
+        title: "03. Signed Client Attestation",
+        body: "Shareable executive sign-off packet ready for enterprise procurement and SOC 2 auditors.",
+        metric: "$0 Hidden Retainers"
+      }
+    ]
+  },
+  "consulting-landing-page": {
+    name: "Executive Advisory Page",
+    slugBase: "executive-advisory",
+    pageType: "website",
+    headline: "We build automated revenue and lead engines for modern service teams",
+    subheadline: "Replace fragmented spreadsheets and manual follow-ups with unified pipeline tracking, billing, and fast booking.",
+    ctaLabel: "Book Discovery Call",
+    primaryColor: "#0284C7",
+    accentColor: "#1E293B",
+    sections: [
+      {
+        title: "01. Pipeline Architecture",
+        body: "Every inbound inquiry routes directly into staged deal pipelines with instant contact enrichment.",
+        metric: "+140% Lead Response"
+      },
+      {
+        title: "02. Direct Invoicing & E-Sign",
+        body: "Convert approved proposals into signed agreements and paid retainers without extra tools.",
+        metric: "Same-Day Close"
+      },
+      {
+        title: "03. Dedicated Team Cadence",
+        body: "Weekly milestone tracking and transparent delivery metrics tailored to your clients.",
+        metric: "24h Support SLA"
+      }
+    ]
+  },
+  "product-launch-waitlist": {
+    name: "Product Launch Waitlist",
+    slugBase: "product-waitlist",
+    pageType: "funnel",
+    headline: "Early access for teams ready to ship faster with full control",
+    subheadline: "Reserve your onboarding slot today and get direct founder onboarding plus locked launch pricing.",
+    ctaLabel: "Reserve Early Access",
+    primaryColor: "#F59E0B",
+    accentColor: "#0A0A0A",
+    sections: [
+      {
+        title: "01. Zero External Lock-In",
+        body: "Run workspaces, customer records, and landing funnels locally on your own terms.",
+        metric: "Instant Setup"
+      },
+      {
+        title: "02. Direct CRM Lead Sync",
+        body: "Every registration feeds automatically into your sales pipeline for immediate follow-up.",
+        metric: "Real-Time Sync"
+      },
+      {
+        title: "03. Priority Founder Onboarding",
+        body: "White-glove migration assistance for the first 50 registered organizations.",
+        metric: "50 Launch Seats"
+      }
+    ]
+  }
+};
+function escapeHtml(value) {
+  const s = typeof value === "string" ? value : String(value ?? "");
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function normalizeHexColor(value, fallback) {
+  const s = typeof value === "string" ? value.trim() : "";
+  return /^#[0-9a-fA-F]{6}$/.test(s) ? s : fallback;
+}
+function normalizeSafeUrl(value, fallback = "#lead-form") {
+  const s = typeof value === "string" ? value.trim() : "";
+  if (!s) return fallback;
+  if (s.startsWith("#") || s.startsWith("/")) return s;
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+  } catch {
+  }
+  return fallback;
+}
+function normalizeSlug(raw, fallback = "page") {
+  const cleaned = raw.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
+  return cleaned || fallback;
+}
+function sanitizeCustomHtml(rawHtml) {
+  return String(rawHtml || "").replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "").replace(/<iframe\b[^<]*(?:(?!<\/iframe>)<[^<]*)*<\/iframe>/gi, "").replace(/<object\b[^<]*(?:(?!<\/object>)<[^<]*)*<\/object>/gi, "").replace(/<embed\b[^>]*>/gi, "").replace(/<meta\b[^>]*http-equiv[^>]*>/gi, "").replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "").replace(/\b(?:javascript|vbscript):/gi, "#blocked:");
+}
+function parseSections(raw) {
+  if (Array.isArray(raw)) {
+    return raw.slice(0, 8).map((item) => {
+      const rec = item && typeof item === "object" ? item : {};
+      return {
+        title: String(rec.title || "").trim().slice(0, 140),
+        body: String(rec.body || "").trim().slice(0, 600),
+        metric: String(rec.metric || "").trim().slice(0, 60)
+      };
+    }).filter((s) => s.title || s.body);
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      return parseSections(JSON.parse(raw));
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+function renderLocalSiteHtml(page) {
+  const safeName = escapeHtml(page.name || "Landing Page");
+  const safeHeadline = escapeHtml(page.headline || page.name || "Welcome");
+  const safeSubheadline = escapeHtml(page.subheadline || "");
+  const safeCtaLabel = escapeHtml(page.ctaLabel || "Get Started");
+  const safeCtaUrl = escapeHtml(normalizeSafeUrl(page.ctaUrl, page.captureLeads ? "#lead-form" : "#overview"));
+  const primary = normalizeHexColor(page.primaryColor, "#00B8D4");
+  const accent = normalizeHexColor(page.accentColor, "#0F172A");
+  if (page.customHtml.trim()) {
+    const cleanBody = sanitizeCustomHtml(page.customHtml);
+    const hasHtmlWrapper = /<!doctype|<html\b/i.test(cleanBody);
+    if (hasHtmlWrapper) return cleanBody;
+    return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${safeName}</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0b0f17; color: #f8fafc; line-height: 1.6; }
+    img { max-width: 100%; height: auto; }
+  </style>
+</head>
+<body>
+${cleanBody}
+</body>
+</html>`;
+  }
+  const sectionsHtml = (page.sections || []).map(
+    (sec, idx) => `
+      <article class="card ${idx === 0 ? "card-wide" : ""}">
+        ${sec.metric ? `<div class="metric">${escapeHtml(sec.metric)}</div>` : ""}
+        <h3>${escapeHtml(sec.title)}</h3>
+        <p>${escapeHtml(sec.body)}</p>
+      </article>`
+  ).join("\n");
+  const leadFormHtml = page.captureLeads ? `
+    <section id="lead-form" class="lead-section">
+      <div class="lead-card">
+        <div class="lead-copy">
+          <h2>${safeCtaLabel}</h2>
+          <p>Share your contact details below and our team will follow up directly in GoHighLevel CRM.</p>
+        </div>
+        <form method="POST" action="/api/v1/public/sites/${encodeURIComponent(page.id)}/lead" class="lead-form">
+          <div class="form-grid">
+            <label>First Name *<input type="text" name="firstName" required maxlength="100" placeholder="Alex" /></label>
+            <label>Last Name<input type="text" name="lastName" maxlength="100" placeholder="Rivera" /></label>
+          </div>
+          <div class="form-grid">
+            <label>Work Email *<input type="email" name="email" required maxlength="200" placeholder="alex@company.com" /></label>
+            <label>Phone Number<input type="tel" name="phone" maxlength="40" placeholder="+1 555 010 2000" /></label>
+          </div>
+          <label>Company / Organization<input type="text" name="company" maxlength="160" placeholder="Acme Corp" /></label>
+          <label>Project Notes<textarea name="notes" rows="3" maxlength="1000" placeholder="Tell us what you want to accomplish..."></textarea></label>
+          <button type="submit" class="btn-primary">${safeCtaLabel}</button>
+        </form>
+      </div>
+    </section>` : "";
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${safeName}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root { --primary: ${primary}; --accent: ${accent}; }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #ffffff;
+      color: #0f172a;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+    header {
+      border-bottom: 1px solid #e2e8f0;
+      background: #ffffff;
+    }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 32px;
+      min-height: 68px;
+    }
+    .wordmark {
+      font-weight: 700; font-size: 18px; color: #0f172a; text-decoration: none;
+      white-space: nowrap; flex-shrink: 0;
+    }
+    nav { display: flex; align-items: center; gap: 24px; font-size: 14px; font-weight: 600; color: #475569; }
+    nav a { color: inherit; text-decoration: none; white-space: nowrap; }
+    nav a:hover { color: #0f172a; }
+    .btn-nav {
+      padding: 10px 18px; border-radius: 8px; background: var(--accent); color: #ffffff;
+      font-size: 13px; font-weight: 600; text-decoration: none; white-space: nowrap; flex-shrink: 0;
+    }
+    .hero {
+      padding: 72px 0 56px;
+      background: linear-gradient(180deg, #f8fafc 0%, #ffffff 100%);
+      border-bottom: 1px solid #e2e8f0;
+    }
+    .hero-inner { max-width: 780px; }
+    .kicker { font-size: 13px; font-weight: 600; color: #475569; margin-bottom: 12px; }
+    h1 {
+      margin: 0 0 20px;
+      font-size: clamp(2.25rem, 4vw, 3.5rem);
+      line-height: 1.1;
+      letter-spacing: -0.025em;
+      color: #0f172a;
+      text-wrap: balance;
+    }
+    .subhead { font-size: 18px; color: #334155; max-width: 65ch; margin: 0 0 28px; }
+    .btn-primary {
+      display: inline-block; padding: 14px 28px; border-radius: 8px; border: 0;
+      background: var(--primary); color: #0f172a; font-size: 15px; font-weight: 700;
+      text-decoration: none; cursor: pointer;
+    }
+    .section { padding: 64px 0; }
+    .bento {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px;
+    }
+    .card {
+      border: 1px solid #e2e8f0; border-radius: 12px; padding: 28px; background: #ffffff;
+    }
+    .card-wide { grid-column: span 2; background: #f8fafc; }
+    .metric {
+      font-size: 13px; font-weight: 700; color: #0f172a; margin-bottom: 8px;
+      font-variant-numeric: tabular-nums;
+    }
+    .card h3 { margin: 0 0 10px; font-size: 20px; color: #0f172a; }
+    .card p { margin: 0; color: #475569; font-size: 15px; }
+    .lead-section { padding: 48px 0 72px; border-top: 1px solid #e2e8f0; background: #f8fafc; }
+    .lead-card {
+      max-width: 1120px; margin: 0 auto; padding: 0 24px;
+      display: grid; grid-template-columns: 1fr 1.2fr; gap: 40px; align-items: start;
+    }
+    .lead-copy h2 { margin: 0 0 12px; font-size: 28px; letter-spacing: -0.02em; }
+    .lead-copy p { margin: 0; color: #475569; font-size: 15px; }
+    .lead-form {
+      background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 28px;
+      display: grid; gap: 14px;
+    }
+    .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    label { display: grid; gap: 6px; font-size: 13px; font-weight: 600; color: #1e293b; }
+    input, textarea {
+      width: 100%; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px;
+      font: inherit; font-size: 14px; color: #0f172a; background: #ffffff;
+    }
+    footer {
+      border-top: 1px solid #e2e8f0; padding: 28px 0; font-size: 13px; color: #64748b;
+      display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px;
+    }
+    @media (max-width: 768px) {
+      nav { display: none; }
+      .bento, .lead-card, .form-grid { grid-template-columns: 1fr; }
+      .card-wide { grid-column: span 1; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap topbar">
+      <a href="#top" class="wordmark">${safeName}</a>
+      <nav>
+        <a href="#overview">Overview</a>
+        <a href="#capabilities">Capabilities</a>
+        ${page.captureLeads ? `<a href="#lead-form">Contact</a>` : ""}
+      </nav>
+      <a href="${safeCtaUrl}" class="btn-nav">${safeCtaLabel}</a>
+    </div>
+  </header>
+
+  <main id="top">
+    <section id="overview" class="hero">
+      <div class="wrap hero-inner">
+        <div class="kicker">${page.pageType === "funnel" ? "Conversion Funnel" : "Website"} \xB7 Direct GoHighLevel CRM</div>
+        <h1>${safeHeadline}</h1>
+        ${safeSubheadline ? `<p class="subhead">${safeSubheadline}</p>` : ""}
+        <a href="${safeCtaUrl}" class="btn-primary">${safeCtaLabel}</a>
+      </div>
+    </section>
+
+    ${sectionsHtml ? `<section id="capabilities" class="section"><div class="wrap"><div class="bento">${sectionsHtml}</div></div></section>` : ""}
+
+    ${leadFormHtml}
+  </main>
+
+  <div class="wrap">
+    <footer>
+      <span>${safeName}</span>
+      <span>Powered by Local GoHighLevel CRM</span>
+    </footer>
+  </div>
+</body>
+</html>`;
+}
+function hydratePageRow(row) {
+  const base = {
+    id: String(row.id),
+    organizationId: String(row.organization_id),
+    name: String(row.name || "Untitled Page"),
+    slug: String(row.slug || row.id),
+    pageType: row.page_type === "website" ? "website" : "funnel",
+    status: row.status === "published" ? "published" : "draft",
+    headline: String(row.headline || ""),
+    subheadline: String(row.subheadline || ""),
+    ctaLabel: String(row.cta_label || "Get Started"),
+    ctaUrl: String(row.cta_url || "#lead-form"),
+    primaryColor: normalizeHexColor(row.primary_color, "#00B8D4"),
+    accentColor: normalizeHexColor(row.accent_color, "#0F172A"),
+    captureLeads: Boolean(row.capture_leads),
+    customHtml: String(row.custom_html || ""),
+    sections: parseSections(row.sections_json),
+    visits: Number(row.visits || 0),
+    submissions: Number(row.submissions || 0),
+    livePath: `/sites/${encodeURIComponent(String(row.id))}`,
+    createdAt: String(row.created_at || ""),
+    updatedAt: String(row.updated_at || "")
+  };
+  return {
+    ...base,
+    renderedHtml: renderLocalSiteHtml(base)
+  };
+}
+function listLocalGhlPages(db2, orgId2, options) {
+  const rows = db2.prepare("SELECT * FROM ghl_local_pages WHERE organization_id = ? ORDER BY updated_at DESC LIMIT 100").all(orgId2);
+  const q = (options?.q || "").trim().toLowerCase();
+  const pageType = (options?.pageType || "").trim().toLowerCase();
+  return rows.map(hydratePageRow).filter((p) => {
+    if (pageType && pageType !== "all" && p.pageType !== pageType) return false;
+    if (!q) return true;
+    return p.name.toLowerCase().includes(q) || p.slug.toLowerCase().includes(q) || p.headline.toLowerCase().includes(q);
+  });
+}
+function getLocalGhlPage(db2, orgId2, pageId) {
+  const row = db2.prepare("SELECT * FROM ghl_local_pages WHERE id = ? AND organization_id = ?").get(pageId, orgId2);
+  return row ? hydratePageRow(row) : null;
+}
+function getPublishedLocalSiteBySlugOrId(db2, slugOrId) {
+  const clean = slugOrId.trim();
+  if (!clean) return null;
+  const row = db2.prepare(
+    `SELECT * FROM ghl_local_pages
+       WHERE status = 'published' AND (id = ? OR slug = ?)
+       ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, updated_at DESC
+       LIMIT 1`
+  ).get(clean, clean, clean);
+  return row ? hydratePageRow(row) : null;
+}
+function createLocalGhlPage(db2, orgId2, payload, uidFn, nowFn) {
+  const preset = payload.templateId ? TEMPLATE_PRESETS[payload.templateId] : void 0;
+  const id = uidFn();
+  const ts = nowFn();
+  const name = (payload.name || preset?.name || "New Landing Page").trim().slice(0, 140);
+  const rawSlug = normalizeSlug(payload.slug || preset?.slugBase || name, "page");
+  const existingSlug = db2.prepare("SELECT id FROM ghl_local_pages WHERE organization_id = ? AND slug = ?").get(orgId2, rawSlug);
+  const slug = existingSlug ? `${rawSlug.slice(0, 54)}-${id.slice(0, 6)}` : rawSlug;
+  const pageType = payload.pageType || preset?.pageType || "funnel";
+  const status = payload.status || "published";
+  const headline = (payload.headline ?? preset?.headline ?? name).trim().slice(0, 260);
+  const subheadline = (payload.subheadline ?? preset?.subheadline ?? "").trim().slice(0, 800);
+  const ctaLabel = (payload.ctaLabel ?? preset?.ctaLabel ?? "Get Started").trim().slice(0, 80);
+  const ctaUrl = normalizeSafeUrl(payload.ctaUrl, "#lead-form").slice(0, 400);
+  const primaryColor = normalizeHexColor(payload.primaryColor || preset?.primaryColor, "#00B8D4");
+  const accentColor = normalizeHexColor(payload.accentColor || preset?.accentColor, "#0F172A");
+  const captureLeads = payload.captureLeads !== void 0 ? payload.captureLeads ? 1 : 0 : 1;
+  const customHtml = sanitizeCustomHtml((payload.customHtml || "").slice(0, 6e4));
+  const sections = parseSections(payload.sections ?? preset?.sections ?? []);
+  db2.prepare(
+    `INSERT INTO ghl_local_pages
+     (id, organization_id, name, slug, page_type, status, headline, subheadline, cta_label, cta_url, primary_color, accent_color, capture_leads, custom_html, sections_json, visits, submissions, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`
+  ).run(
+    id,
+    orgId2,
+    name,
+    slug,
+    pageType,
+    status,
+    headline,
+    subheadline,
+    ctaLabel,
+    ctaUrl,
+    primaryColor,
+    accentColor,
+    captureLeads,
+    customHtml,
+    JSON.stringify(sections),
+    ts,
+    ts
+  );
+  return getLocalGhlPage(db2, orgId2, id);
+}
+function updateLocalGhlPage(db2, orgId2, pageId, updates, nowFn) {
+  const existing = getLocalGhlPage(db2, orgId2, pageId);
+  if (!existing) return null;
+  const ts = nowFn();
+  const nextName = updates.name !== void 0 ? updates.name.trim().slice(0, 140) || existing.name : existing.name;
+  let nextSlug = updates.slug !== void 0 ? normalizeSlug(updates.slug, existing.slug) : existing.slug;
+  if (nextSlug !== existing.slug) {
+    const clash = db2.prepare("SELECT id FROM ghl_local_pages WHERE organization_id = ? AND slug = ? AND id != ?").get(orgId2, nextSlug, pageId);
+    if (clash) {
+      nextSlug = `${nextSlug.slice(0, 54)}-${pageId.slice(0, 6)}`;
+    }
+  }
+  const nextType = updates.pageType || existing.pageType;
+  const nextStatus = updates.status || existing.status;
+  const nextHeadline = updates.headline !== void 0 ? updates.headline.trim().slice(0, 260) : existing.headline;
+  const nextSub = updates.subheadline !== void 0 ? updates.subheadline.trim().slice(0, 800) : existing.subheadline;
+  const nextCtaLabel = updates.ctaLabel !== void 0 ? updates.ctaLabel.trim().slice(0, 80) : existing.ctaLabel;
+  const nextCtaUrl = updates.ctaUrl !== void 0 ? normalizeSafeUrl(updates.ctaUrl, existing.ctaUrl).slice(0, 400) : existing.ctaUrl;
+  const nextPrimary = updates.primaryColor !== void 0 ? normalizeHexColor(updates.primaryColor, existing.primaryColor) : existing.primaryColor;
+  const nextAccent = updates.accentColor !== void 0 ? normalizeHexColor(updates.accentColor, existing.accentColor) : existing.accentColor;
+  const nextCapture = updates.captureLeads !== void 0 ? updates.captureLeads ? 1 : 0 : existing.captureLeads ? 1 : 0;
+  const nextCustomHtml = updates.customHtml !== void 0 ? sanitizeCustomHtml(updates.customHtml.slice(0, 6e4)) : existing.customHtml;
+  const nextSections = updates.sections !== void 0 ? parseSections(updates.sections) : existing.sections;
+  db2.prepare(
+    `UPDATE ghl_local_pages
+     SET name = ?, slug = ?, page_type = ?, status = ?, headline = ?, subheadline = ?,
+         cta_label = ?, cta_url = ?, primary_color = ?, accent_color = ?,
+         capture_leads = ?, custom_html = ?, sections_json = ?, updated_at = ?
+     WHERE id = ? AND organization_id = ?`
+  ).run(
+    nextName,
+    nextSlug,
+    nextType,
+    nextStatus,
+    nextHeadline,
+    nextSub,
+    nextCtaLabel,
+    nextCtaUrl,
+    nextPrimary,
+    nextAccent,
+    nextCapture,
+    nextCustomHtml,
+    JSON.stringify(nextSections),
+    ts,
+    pageId,
+    orgId2
+  );
+  return getLocalGhlPage(db2, orgId2, pageId);
+}
+function deleteLocalGhlPage(db2, orgId2, pageId) {
+  const res = db2.prepare("DELETE FROM ghl_local_pages WHERE id = ? AND organization_id = ?").run(pageId, orgId2);
+  return res.changes > 0;
+}
+function recordLocalSiteVisit(db2, pageId) {
+  db2.prepare("UPDATE ghl_local_pages SET visits = visits + 1 WHERE id = ?").run(pageId);
+}
+function captureLocalSiteLead(db2, page, lead, uidFn, nowFn) {
+  const contact = createLocalGhlContact(
+    db2,
+    page.organizationId,
+    null,
+    {
+      firstName: lead.firstName,
+      lastName: lead.lastName,
+      email: lead.email,
+      phone: lead.phone,
+      companyName: lead.company,
+      tags: ["site-lead", page.slug]
+    },
+    uidFn,
+    nowFn
+  );
+  const opportunity = createLocalGhlOpportunity(
+    db2,
+    page.organizationId,
+    null,
+    {
+      name: `${page.name} \u2014 ${contact.contactName || contact.email || "Website Lead"}`.slice(0, 180),
+      contactId: contact.id,
+      monetaryValue: 2500
+    },
+    uidFn,
+    nowFn
+  );
+  db2.prepare(
+    "UPDATE ghl_local_pages SET submissions = submissions + 1, updated_at = ? WHERE id = ?"
+  ).run(nowFn(), page.id);
+  return { contact, opportunity };
+}
+
+// server/workspaceAgent.ts
+var VALID_TABS = /* @__PURE__ */ new Set([
+  "work",
+  "chat",
+  "agents",
+  "tasks",
+  "council",
+  "memory",
+  "workflows",
+  "business",
+  "pricing",
+  "admin",
+  "spectacle"
+]);
+var VALID_BUSINESS_SECTIONS = /* @__PURE__ */ new Set([
+  "native",
+  "ghl",
+  "revenue",
+  "model",
+  "contracts",
+  "comms",
+  "telephony",
+  "engagements",
+  "ollama",
+  "checklist"
+]);
+var VALID_NATIVE_SUBTABS = /* @__PURE__ */ new Set([
+  "crm",
+  "commerce",
+  "vault",
+  "contracts",
+  "comms",
+  "checklist"
+]);
+var VALID_GHL_PANELS = /* @__PURE__ */ new Set([
+  "contacts",
+  "opportunities",
+  "invoices",
+  "calendars",
+  "conversations",
+  "webhooks",
+  "sites"
+]);
+var VALID_CHECKLIST_KEYS = new Set(GHL_CORE_CHECKLIST.map((item) => item.key));
+var VALID_PROVIDERS = /* @__PURE__ */ new Set(["gemini", "openai", "anthropic", "ollama"]);
+var VALID_PLANS = /* @__PURE__ */ new Set([
+  "free",
+  "core-essential",
+  "core-integrations",
+  "core-enterprise",
+  "api-only",
+  "white-label"
+]);
+var DEFAULT_MODELS = {
+  gemini: "gemini-4-hydrogen",
+  openai: "gpt-4o-mini",
+  anthropic: "claude-3-5-haiku-latest",
+  ollama: "qwen2.5:0.5b"
+};
+function parsePluginList(raw) {
+  if (!Array.isArray(raw)) return [];
+  return Array.from(
+    new Set(
+      raw.filter(
+        (item) => typeof item === "string" && isValidPluginId(item)
+      )
+    )
+  ).slice(0, 10);
+}
+function parsePluginIdsJson(raw) {
+  if (!raw) return [];
+  try {
+    return parsePluginList(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+function buildWorkspaceSnapshotText(db2, organizationId, userId, clientContext) {
+  const org = db2.prepare("SELECT id, name, plan, brand_voice FROM organizations WHERE id = ?").get(organizationId);
+  const user = db2.prepare("SELECT id, email, role FROM users WHERE id = ?").get(userId);
+  const agents = db2.prepare(
+    "SELECT id, name, role, provider, model, enabled, plugin_ids, created_at FROM agents WHERE organization_id = ? ORDER BY created_at DESC LIMIT 30"
+  ).all(organizationId);
+  const tasks = db2.prepare(
+    "SELECT id, title, status, agent_id, substr(description, 1, 140) AS description_preview, substr(COALESCE(result, ''), 1, 160) AS result_preview, created_at FROM tasks WHERE organization_id = ? ORDER BY created_at DESC LIMIT 15"
+  ).all(organizationId);
+  const conversations = db2.prepare(
+    `SELECT c.id, c.title, c.created_at,
+              (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS msg_count,
+              (SELECT substr(content, 1, 120) FROM messages m WHERE m.conversation_id = c.id ORDER BY created_at DESC LIMIT 1) AS last_msg
+       FROM conversations c
+       WHERE c.organization_id = ? AND c.user_id = ?
+       ORDER BY c.created_at DESC LIMIT 25`
+  ).all(organizationId, userId);
+  const memories = db2.prepare(
+    `SELECT id, scope, substr(content, 1, 200) AS content_preview, created_at
+       FROM memories
+       WHERE organization_id = ? AND (scope = 'shared' OR user_id = ?)
+       ORDER BY created_at DESC LIMIT 20`
+  ).all(organizationId, userId);
+  const workflows = db2.prepare(
+    "SELECT id, name, definition, enabled, created_at FROM workflows WHERE organization_id = ? ORDER BY created_at DESC LIMIT 15"
+  ).all(organizationId);
+  const documents = db2.prepare(
+    "SELECT id, filename, mime_type, size_bytes, conversation_id, created_at FROM documents WHERE organization_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 20"
+  ).all(organizationId, userId);
+  const lines = [
+    "=== LIVE WORKSPACE STATE (REAL-TIME DATABASE SNAPSHOT) ===",
+    `Organization: ${org?.name || "Unknown"} (plan: ${org?.plan || "free"})`,
+    `User: ${user?.email || "Unknown"} (role: ${user?.role || "member"})`
+  ];
+  if (org?.brand_voice && org.brand_voice.trim()) {
+    lines.push(
+      `Organization Brand Voice & Guidelines (MUST FOLLOW IN ALL RESPONSES):
+${org.brand_voice.trim()}`
+    );
+  }
+  if (clientContext) {
+    lines.push(
+      `Current UI Page/Channel: ${clientContext.activeTab}${clientContext.isSplit ? ` (split view, active pane: ${clientContext.activePaneId || "A"})` : ""}`
+    );
+    if (clientContext.draftPrompt?.trim()) {
+      lines.push(`Current Box Draft: "${clientContext.draftPrompt.trim().slice(0, 200)}"`);
+    }
+  }
+  lines.push(
+    `
+Agents (${agents.length}):`,
+    agents.length === 0 ? "- None created yet." : agents.map(
+      (a) => `- [${a.enabled ? "enabled" : "paused"}] ${a.name} (id: ${a.id}, ${a.provider}/${a.model}, plugins: ${parsePluginIdsJson(a.plugin_ids).join(",") || "auto"}) \u2014 Role: ${a.role.slice(0, 180)}`
+    ).join("\n")
+  );
+  lines.push(
+    `
+Saved Conversations (${conversations.length}):`,
+    conversations.length === 0 ? "- None yet." : conversations.map(
+      (c) => `- "${c.title}" (id: ${c.id}, messages: ${c.msg_count}, date: ${c.created_at}${c.last_msg ? `, latest: "${c.last_msg.replace(/\s+/g, " ")}"` : ""})`
+    ).join("\n")
+  );
+  lines.push(
+    `
+Tasks (${tasks.length}):`,
+    tasks.length === 0 ? "- None yet." : tasks.map(
+      (t) => `- [${t.status}] ${t.title} (id: ${t.id}) \u2014 ${t.description_preview}${t.result_preview ? ` | Result: ${t.result_preview.replace(/\s+/g, " ")}` : ""}`
+    ).join("\n")
+  );
+  lines.push(
+    `
+Knowledge Memories (${memories.length}):`,
+    memories.length === 0 ? "- None yet." : memories.map((m) => `- [${m.scope}] (${m.id}) ${m.content_preview.replace(/\s+/g, " ")}`).join("\n")
+  );
+  lines.push(
+    `
+Workflows (${workflows.length}):`,
+    workflows.length === 0 ? "- None yet." : workflows.map((w) => {
+      let stepCount = 0;
+      try {
+        stepCount = JSON.parse(w.definition).length;
+      } catch {
+        stepCount = 0;
+      }
+      return `- ${w.name} (id: ${w.id}, ${stepCount} steps)`;
+    }).join("\n")
+  );
+  lines.push(
+    `
+Uploaded Documents (${documents.length}):`,
+    documents.length === 0 ? "- None yet." : documents.map(
+      (d) => `- ${d.filename} (${d.size_bytes} bytes, id: ${d.id}${d.conversation_id ? `, conv: ${d.conversation_id}` : ""})`
+    ).join("\n")
+  );
+  try {
+    const ghlRow = db2.prepare(
+      `SELECT auth_mode, location_id, location_name, last_tested_at, last_test_status, last_test_message,
+                (pit_token != '') AS has_pit,
+                (oauth_access_token != '') AS has_oauth,
+                (oauth_client_id != '') AS has_client_id,
+                (webhook_secret != '') AS has_webhook
+         FROM ghl_integrations WHERE organization_id = ?`
+    ).get(organizationId);
+    const checklistRows = db2.prepare("SELECT item_key, checked, note FROM ghl_checklist_state WHERE organization_id = ?").all(organizationId);
+    const checkedKeys = new Set(checklistRows.filter((r) => r.checked === 1).map((r) => r.item_key));
+    const ghlWebhookCountRow = db2.prepare("SELECT COUNT(*) AS cnt FROM ghl_webhook_events WHERE organization_id = ?").get(organizationId);
+    const hasToken = Boolean(ghlRow?.has_pit || ghlRow?.has_oauth);
+    const ghlConfigured = Boolean(hasToken && ghlRow?.location_id);
+    const pendingGhlKeys = GHL_CORE_CHECKLIST.filter((i) => !checkedKeys.has(i.key)).slice(0, 12).map((i) => i.key);
+    const bhContactCount = db2.prepare("SELECT COUNT(*) AS cnt FROM bh_contacts WHERE tenant_org_id = ?").get(organizationId).cnt;
+    const bhRecentContacts = db2.prepare(
+      "SELECT id, first_name, last_name, company, email, phone, status FROM bh_contacts WHERE tenant_org_id = ? ORDER BY created_at DESC LIMIT 8"
+    ).all(organizationId);
+    const bhPipelines = db2.prepare("SELECT id, name, is_default FROM bh_pipelines WHERE tenant_org_id = ? ORDER BY created_at DESC LIMIT 8").all(organizationId);
+    const bhDeals = db2.prepare(
+      `SELECT d.id, d.name, d.value, d.status, s.name AS stage_name
+         FROM bh_deals d
+         LEFT JOIN bh_pipeline_stages s ON s.id = d.stage_id
+         WHERE d.tenant_org_id = ?
+         ORDER BY d.created_at DESC LIMIT 8`
+    ).all(organizationId);
+    const bhOpenDealStats = db2.prepare(
+      "SELECT COUNT(*) AS cnt, COALESCE(SUM(value), 0) AS total FROM bh_deals WHERE tenant_org_id = ? AND status = 'open'"
+    ).get(organizationId);
+    const bhInvStats = db2.prepare(
+      "SELECT COUNT(*) AS cnt, COALESCE(SUM(CASE WHEN total - amount_paid > 0 THEN total - amount_paid ELSE 0 END), 0) AS balance FROM bh_invoices WHERE tenant_org_id = ?"
+    ).get(organizationId);
+    const bhContractCount = db2.prepare("SELECT COUNT(*) AS cnt FROM bh_contracts WHERE tenant_org_id = ?").get(organizationId).cnt;
+    const bhEngagementCount = db2.prepare("SELECT COUNT(*) AS cnt FROM bh_engagements WHERE tenant_org_id = ?").get(organizationId).cnt;
+    const legacyEngCount = db2.prepare("SELECT COUNT(*) AS cnt FROM business_engagements WHERE organization_id = ?").get(organizationId).cnt;
+    const providerRow = db2.prepare(
+      `SELECT revenue_mode, comms_provider,
+                (stripe_secret_key != '') AS stripe_ok,
+                (twilio_account_sid != '' AND twilio_auth_token != '') AS twilio_ok,
+                (resend_api_key != '') AS resend_ok
+         FROM business_provider_settings WHERE organization_id = ?`
+    ).get(organizationId);
+    const bhIntegrationRows = db2.prepare("SELECT provider, enabled, settings FROM bh_integration_settings WHERE tenant_org_id = ?").all(organizationId);
+    lines.push(
+      `
+GoHighLevel & Business Hub Live State (Local-First Native Engine: ACTIVE):`,
+      `- GoHighLevel Prototype Engine: ACTIVE (Local Open-Source Mode \xB7 zero API keys or tokens required${ghlConfigured ? ` + External Sync: ${ghlRow?.location_name || ghlRow?.location_id}` : ""})`,
+      `  \u2022 Location ID: ${ghlRow?.location_id || "local-ghl-prototype"} | Location Name: ${ghlRow?.location_name || "Local GoHighLevel Prototype"}`,
+      `  \u2022 Optional External API v2 Credentials Present: PIT Token=${Boolean(ghlRow?.has_pit)}, OAuth Token=${Boolean(ghlRow?.has_oauth)}, Webhook Secret=${Boolean(ghlRow?.has_webhook)}`,
+      `  \u2022 Status: ${ghlConfigured ? ghlRow?.last_test_status || "connected" : "local_active"}${ghlRow?.last_test_message ? ` \u2014 ${ghlRow.last_test_message}` : ""} | Webhooks Logged: ${ghlWebhookCountRow?.cnt || 0}`,
+      `  \u2022 GHL 36-Item Implementation Checklist: ${checkedKeys.size}/${GHL_CORE_CHECKLIST.length} checked${pendingGhlKeys.length > 0 ? ` | Next unchecked keys: ${pendingGhlKeys.join(", ")}` : ""}`,
+      `- Native Business Hub CRM: Contacts=${bhContactCount}, Pipelines=${bhPipelines.length}, Open Deals=${bhOpenDealStats.cnt} ($${Number(
+        bhOpenDealStats.total || 0
+      ).toLocaleString()}), Invoices=${bhInvStats.cnt} (Balance Due: $${Number(
+        bhInvStats.balance || 0
+      ).toLocaleString()}), Contracts=${bhContractCount}, Vault Engagements=${bhEngagementCount + legacyEngCount}`,
+      `- Optional Business Providers: Stripe=${Boolean(providerRow?.stripe_ok)}, Twilio=${Boolean(
+        providerRow?.twilio_ok
+      )}, Resend=${Boolean(providerRow?.resend_ok)}${bhIntegrationRows.length > 0 ? ` | Vault Settings: ${bhIntegrationRows.map((r) => `${r.provider}(${r.enabled ? "enabled" : "saved"})`).join(", ")}` : ""}`
+    );
+    if (bhRecentContacts.length > 0) {
+      lines.push(
+        `  \u2022 Recent Native CRM Contacts: ${bhRecentContacts.map(
+          (c) => `${[c.first_name, c.last_name].filter(Boolean).join(" ") || c.email || c.id.slice(0, 8)} (${c.status}${c.company ? `, ${c.company}` : ""}${c.email ? `, ${c.email}` : ""}, id:${c.id})`
+        ).join("; ")}`
+      );
+    }
+    if (bhPipelines.length > 0) {
+      lines.push(
+        `  \u2022 Native Pipelines: ${bhPipelines.map((p) => `${p.name} (id:${p.id}${p.is_default ? ", default" : ""})`).join("; ")}`
+      );
+    }
+    if (bhDeals.length > 0) {
+      lines.push(
+        `  \u2022 Recent Deals: ${bhDeals.map(
+          (d) => `${d.name} ($${Number(d.value || 0).toLocaleString()}, ${d.status}${d.stage_name ? `/${d.stage_name}` : ""}, id:${d.id})`
+        ).join("; ")}`
+      );
+    }
+  } catch {
+  }
+  lines.push(
+    "\nConnected Plugin IDs available: " + PLUGIN_IDS.join(", "),
+    "Workspace Pages/Tabs available: work (Live Work Canvas), chat (AI Chat), agents (Agents), tasks (Tasks), council (Agent Council), memory (Knowledge), workflows (Workflows), business (Business Hub & GoHighLevel CRM), pricing (Pricing), admin (Admin), spectacle (3D Core).",
+    "Business Hub Sub-Sections (when opening tab 'business'): native (crm, commerce, vault, contracts, comms, checklist), ghl (contacts, opportunities, invoices, calendars, conversations, webhooks, sites), revenue, model, contracts, comms, telephony, engagements, ollama, checklist.",
+    "IMPORTANT AUTONOMY & BOUNDARY RULES:",
+    "1. You HAVE full direct control inside ARTEX AI: use tools to open any page or Business Hub / GoHighLevel sub-section (navigate_to_page), visually fill out any UI form on screen including CRM/GHL forms (fill_form), inspect GoHighLevel & CRM records (inspect_gohighlevel_and_crm), create CRM contacts/deals (create_crm_contact, create_crm_opportunity), update GHL checklist items (update_ghl_checklist), or operate GoHighLevel CRM & Websites/Funnels Builder actions directly (manage_ghl_crm).",
+    "2. GoHighLevel runs locally out-of-the-box in ARTEX AI with ZERO API keys or tokens required! Use manage_ghl_crm (including create_page, update_page, publish_page, list_pages, create_contact, create_opportunity), inspect_gohighlevel_and_crm, create_crm_contact, and create_crm_opportunity freely whenever an unlocked Business Hub user asks (ONLY the Paygate restricts unpaid tiers \u2014 never tell an unlocked user that API keys or external tokens are needed for GoHighLevel).",
+    "3. Gmail / Google Workspace OAuth is disabled unless the user enables it \u2014 do NOT claim you can read external Gmail.",
+    "4. OS / External Desktop Boundary ('Remote Desktop Commander'): Inside this web workspace you can open pages and fill forms autonomously, but as a browser-based web app you cannot move a user's OS mouse or fill forms inside external native Mac desktop apps (Mail, Chrome windows outside this app, Terminal) unless a separate local desktop automation agent is run on their machine. Always be transparent about this boundary."
+  );
+  return lines.join("\n");
+}
+var WORKSPACE_FUNCTION_DECLARATIONS = [
+  {
+    name: "navigate_to_page",
+    description: "Open or switch to any workspace page/tab in the UI, including any Business Hub sub-section (native CRM, GoHighLevel, revenue, engagements, checklist) or GHL data panel.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        tab: {
+          type: Type.STRING,
+          description: "Target page: work, chat, agents, tasks, council, memory, workflows, business, pricing, admin, or spectacle"
+        },
+        businessSection: {
+          type: Type.STRING,
+          description: "Optional when tab is business: native, ghl, revenue, model, contracts, comms, telephony, engagements, ollama, or checklist"
+        },
+        nativeSubTab: {
+          type: Type.STRING,
+          description: "Optional when businessSection is native: crm, commerce, vault, contracts, comms, or checklist"
+        },
+        ghlPanel: {
+          type: Type.STRING,
+          description: "Optional when businessSection is ghl: contacts, opportunities, invoices, calendars, conversations, webhooks, or sites (Websites & Funnels Builder)"
+        },
+        splitView: {
+          type: Type.BOOLEAN,
+          description: "Optional: when navigating to work, true enables split conversation view, false sets single view"
+        },
+        activePane: {
+          type: Type.STRING,
+          description: "Optional: A or B when in Live Work split view"
+        }
+      },
+      required: ["tab"]
+    }
+  },
+  {
+    name: "fill_form",
+    description: "Open a page (or Business Hub / GoHighLevel sub-section) and visually pre-fill form fields on screen without submitting unless the user asks.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        target: {
+          type: Type.STRING,
+          description: "Form target: agent, task, memory, workflow, council, chat_prompt, work_prompt, bh_contact, bh_deal, bh_invoice, bh_connection, ghl_config, ghl_contact, ghl_deal, or ghl_message"
+        },
+        name: { type: Type.STRING, description: "For agent, workflow, or deal name" },
+        role: { type: Type.STRING, description: "For agent role/description" },
+        provider: {
+          type: Type.STRING,
+          description: "For agent provider (gemini, openai, anthropic, ollama) or bh_connection provider (gohighlevel, twilio, resend, stripe)"
+        },
+        model: { type: Type.STRING, description: "For agent model identifier" },
+        pluginIds: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: "For agent plugins"
+        },
+        title: { type: Type.STRING, description: "For task title" },
+        description: { type: Type.STRING, description: "For task or invoice item description" },
+        agentName: { type: Type.STRING, description: "For task or council agent selection by name" },
+        content: { type: Type.STRING, description: "For memory content" },
+        scope: { type: Type.STRING, description: "For memory scope: private or shared" },
+        prompt: { type: Type.STRING, description: "For council, chat_prompt, or work_prompt text" },
+        firstName: { type: Type.STRING, description: "For bh_contact or ghl_contact first name" },
+        lastName: { type: Type.STRING, description: "For bh_contact or ghl_contact last name" },
+        company: { type: Type.STRING, description: "For bh_contact or ghl_contact company" },
+        email: { type: Type.STRING, description: "For bh_contact or ghl_contact email" },
+        phone: { type: Type.STRING, description: "For bh_contact or ghl_contact phone" },
+        tags: { type: Type.STRING, description: "For bh_contact comma-separated tags" },
+        dealName: { type: Type.STRING, description: "For bh_deal or ghl_deal deal/opportunity name" },
+        monetaryValue: { type: Type.NUMBER, description: "For bh_deal or ghl_deal dollar value" },
+        contactId: { type: Type.STRING, description: "For bh_deal, bh_invoice, ghl_deal, or ghl_message contact ID" },
+        pipelineId: { type: Type.STRING, description: "For bh_deal or ghl_deal pipeline ID" },
+        quantity: { type: Type.NUMBER, description: "For bh_invoice quantity" },
+        unitPrice: { type: Type.NUMBER, description: "For bh_invoice unit price" },
+        discount: { type: Type.NUMBER, description: "For bh_invoice discount amount" },
+        accountConfig: { type: Type.STRING, description: "For bh_connection non-secret Location ID, Account SID, or Sender Email" },
+        authMode: { type: Type.STRING, description: "For ghl_config: pit or oauth" },
+        locationId: { type: Type.STRING, description: "For ghl_config non-secret GHL Location ID" },
+        oauthClientId: { type: Type.STRING, description: "For ghl_config non-secret GHL OAuth Client ID" },
+        messageType: { type: Type.STRING, description: "For ghl_message: Email or SMS" },
+        subject: { type: Type.STRING, description: "For ghl_message Email subject" },
+        body: { type: Type.STRING, description: "For ghl_message body text" }
+      },
+      required: ["target"]
+    }
+  },
+  {
+    name: "create_agent",
+    description: "Create and permanently save a new specialized AI agent with its name, description/role, provider, model, and optional connected plugins in the database.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        name: { type: Type.STRING, description: "Agent name (min 2 chars)" },
+        role: { type: Type.STRING, description: "Agent role and detailed instructions/description" },
+        provider: {
+          type: Type.STRING,
+          description: "gemini, openai, anthropic, or ollama (default gemini)"
+        },
+        model: { type: Type.STRING, description: "Model ID (default gemini-4-hydrogen)" },
+        pluginIds: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: "Optional connected plugin IDs"
+        },
+        openPage: {
+          type: Type.BOOLEAN,
+          description: "If true, navigate to the Agents page after saving so the user sees it"
+        }
+      },
+      required: ["name", "role"]
+    }
+  },
+  {
+    name: "update_agent",
+    description: "Update an existing AI agent's name, role/description, enabled status, provider, model, or plugins in the database.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        agentId: { type: Type.STRING, description: "Existing agent UUID if known" },
+        matchName: { type: Type.STRING, description: "Existing agent name to match if UUID not provided" },
+        name: { type: Type.STRING, description: "New agent name" },
+        role: { type: Type.STRING, description: "New role/description" },
+        provider: { type: Type.STRING, description: "New provider" },
+        model: { type: Type.STRING, description: "New model" },
+        enabled: { type: Type.BOOLEAN, description: "Enable or pause the agent" },
+        pluginIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+        openPage: { type: Type.BOOLEAN }
+      }
+    }
+  },
+  {
+    name: "delete_agent",
+    description: "Delete an existing AI agent from the database by ID or name.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        agentId: { type: Type.STRING },
+        matchName: { type: Type.STRING }
+      }
+    }
+  },
+  {
+    name: "create_task",
+    description: "Create and save a task in the database, optionally assigning an agent and running it immediately.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING, description: "Task title" },
+        description: { type: Type.STRING, description: "Detailed task instructions" },
+        agentId: { type: Type.STRING, description: "Optional assigned agent UUID" },
+        agentName: { type: Type.STRING, description: "Optional assigned agent name" },
+        runNow: { type: Type.BOOLEAN, description: "If true and agent assigned, execute the task immediately" },
+        openPage: { type: Type.BOOLEAN, description: "If true, open the Tasks page" }
+      },
+      required: ["title", "description"]
+    }
+  },
+  {
+    name: "save_memory",
+    description: "Save a fact, note, SOP, or decision into the FTS5 Knowledge Memory database.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        content: { type: Type.STRING, description: "Knowledge content to store" },
+        scope: { type: Type.STRING, description: "private or shared (default shared)" },
+        openPage: { type: Type.BOOLEAN }
+      },
+      required: ["content"]
+    }
+  },
+  {
+    name: "search_memory",
+    description: "Search the organization's SQLite FTS5 Knowledge Memory entries.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: "Search keywords" }
+      },
+      required: ["query"]
+    }
+  },
+  {
+    name: "create_workflow",
+    description: "Create and save a multi-step sequential agent workflow, optionally executing it immediately.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        name: { type: Type.STRING, description: "Workflow name" },
+        steps: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              agentName: { type: Type.STRING },
+              agentId: { type: Type.STRING },
+              title: { type: Type.STRING },
+              description: { type: Type.STRING }
+            },
+            required: ["title", "description"]
+          }
+        },
+        runNow: { type: Type.BOOLEAN },
+        openPage: { type: Type.BOOLEAN }
+      },
+      required: ["name", "steps"]
+    }
+  },
+  {
+    name: "run_council",
+    description: "Run a sequential Agent Council across 2 or more enabled agents and synthesize their findings.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        prompt: { type: Type.STRING },
+        agentNamesOrIds: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: "2+ enabled agent names or IDs"
+        },
+        openPage: { type: Type.BOOLEAN }
+      },
+      required: ["prompt"]
+    }
+  },
+  {
+    name: "open_conversation",
+    description: "Find and open a saved conversation in AI Chat or Live Work by ID or title keywords.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        conversationId: { type: Type.STRING, description: "Conversation UUID if known" },
+        titleQuery: { type: Type.STRING, description: "Search text matching conversation title or message" },
+        target: { type: Type.STRING, description: "chat or work (default chat)" }
+      }
+    }
+  },
+  {
+    name: "update_plan",
+    description: "Switch the organization's commercial plan tier.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        plan: {
+          type: Type.STRING,
+          description: "free, core-essential, core-integrations, core-enterprise, api-only, or white-label"
+        },
+        openPage: { type: Type.BOOLEAN }
+      },
+      required: ["plan"]
+    }
+  },
+  {
+    name: "set_brand_voice",
+    description: "Save or update the organization's brand voice, tone, and style guidelines.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        brandVoice: {
+          type: Type.STRING,
+          description: "Tone, formatting, and brand voice rules to apply to all AI replies"
+        },
+        openPage: { type: Type.BOOLEAN }
+      },
+      required: ["brandVoice"]
+    }
+  },
+  {
+    name: "inspect_gohighlevel_and_crm",
+    description: "Inspect GoHighLevel integration readiness, checklist progress, and Native Business Hub CRM records (contacts, pipelines, deals, invoices, contracts, engagements). Never exposes raw API tokens or secrets.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        search: { type: Type.STRING, description: "Optional search filter for contacts or deals" },
+        fetchLiveGhl: {
+          type: Type.BOOLEAN,
+          description: "If true and GoHighLevel is configured, fetch live GHL API v2 contacts, pipelines, and opportunities"
+        }
+      }
+    }
+  },
+  {
+    name: "create_crm_contact",
+    description: "Create and save a contact/lead in Native Business Hub SQLite CRM, optionally syncing to GoHighLevel if GHL is configured.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        firstName: { type: Type.STRING, description: "First name" },
+        lastName: { type: Type.STRING, description: "Optional last name" },
+        company: { type: Type.STRING, description: "Optional company name" },
+        email: { type: Type.STRING, description: "Optional email" },
+        phone: { type: Type.STRING, description: "Optional phone number" },
+        tags: { type: Type.ARRAY, items: { type: Type.STRING }, description: "Optional tags" },
+        status: { type: Type.STRING, description: "lead, qualified, customer, or archived" },
+        syncToGhl: { type: Type.BOOLEAN, description: "If true and GHL is configured, push contact to GoHighLevel" },
+        openPage: { type: Type.BOOLEAN, description: "If true, navigate to Business Hub CRM" }
+      },
+      required: ["firstName"]
+    }
+  },
+  {
+    name: "create_crm_opportunity",
+    description: "Create and save a sales deal/opportunity in the Native Business Hub CRM pipeline (automatically ensuring a default pipeline exists if none is present).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        name: { type: Type.STRING, description: "Deal / opportunity title" },
+        value: { type: Type.NUMBER, description: "Monetary deal value in USD" },
+        contactName: { type: Type.STRING, description: "Optional contact name/email to link" },
+        contactId: { type: Type.STRING, description: "Optional existing contact UUID" },
+        pipelineName: { type: Type.STRING, description: "Optional pipeline name" },
+        status: { type: Type.STRING, description: "open, won, or lost" },
+        openPage: { type: Type.BOOLEAN, description: "If true, navigate to Business Hub CRM" }
+      },
+      required: ["name"]
+    }
+  },
+  {
+    name: "update_ghl_checklist",
+    description: "Check or uncheck an item in the 36-item GoHighLevel Implementation Checklist and optionally attach a note.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        key: {
+          type: Type.STRING,
+          description: "GHL checklist key, e.g. contacts, opportunities, workflows, invoices, calendars, forms, sub_accounts_locations"
+        },
+        checked: { type: Type.BOOLEAN, description: "true to mark complete, false to uncheck" },
+        note: { type: Type.STRING, description: "Optional implementation note" },
+        openPage: { type: Type.BOOLEAN, description: "If true, navigate to the GoHighLevel Checklist section" }
+      },
+      required: ["key", "checked"]
+    }
+  },
+  {
+    name: "manage_ghl_crm",
+    description: "Execute GoHighLevel CRM & Websites/Funnels Builder operations directly (works 100% locally in SQLite with zero API keys required, or via live GHL API v2 for CRM if optional external credentials are linked): test_connection, list_contacts, create_contact, list_pipelines, list_opportunities, create_opportunity, list_conversations, send_message, list_calendars, list_invoices, list_pages, create_page, update_page, publish_page, delete_page.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: "Action: test_connection, list_contacts, create_contact, list_pipelines, list_opportunities, create_opportunity, list_conversations, send_message, list_calendars, list_invoices, list_pages, create_page, update_page, publish_page, or delete_page"
+        },
+        query: { type: Type.STRING, description: "Optional search query for listing" },
+        firstName: { type: Type.STRING },
+        lastName: { type: Type.STRING },
+        email: { type: Type.STRING },
+        phone: { type: Type.STRING },
+        companyName: { type: Type.STRING },
+        contactId: { type: Type.STRING },
+        pipelineId: { type: Type.STRING },
+        name: { type: Type.STRING, description: "Opportunity name or Website/Funnel page name" },
+        monetaryValue: { type: Type.NUMBER },
+        messageType: { type: Type.STRING, description: "Email or SMS for send_message" },
+        subject: { type: Type.STRING },
+        message: { type: Type.STRING },
+        templateId: {
+          type: Type.STRING,
+          description: "Optional page template for create_page: security-audit-funnel, consulting-landing-page, or product-launch-waitlist"
+        },
+        pageId: { type: Type.STRING, description: "Target page ID for update_page, publish_page, or delete_page" },
+        pageType: { type: Type.STRING, description: "funnel or website" },
+        status: { type: Type.STRING, description: "draft or published" },
+        slug: { type: Type.STRING, description: "URL slug for the hosted /sites/:slug page" },
+        headline: { type: Type.STRING, description: "Hero headline for landing page or funnel" },
+        subheadline: { type: Type.STRING, description: "Hero subheadline copy" },
+        ctaLabel: { type: Type.STRING, description: "Primary CTA button label" },
+        primaryColor: { type: Type.STRING, description: "Hex brand color e.g. #00B8D4" },
+        captureLeads: { type: Type.BOOLEAN, description: "Whether the page renders a live CRM lead-capture form" },
+        customHtml: { type: Type.STRING, description: "Optional sanitized custom HTML fragment for the page" },
+        openPage: { type: Type.BOOLEAN, description: "If true (default on page create/update/publish), open Websites & Funnels in UI" }
+      },
+      required: ["action"]
+    }
+  }
+];
+function findAgent(db2, organizationId, agentId, agentName, onlyEnabled = false) {
+  const enabledClause = onlyEnabled ? " AND enabled = 1" : "";
+  if (agentId?.trim()) {
+    const byId = db2.prepare(`SELECT * FROM agents WHERE id = ? AND organization_id = ?${enabledClause}`).get(agentId.trim(), organizationId);
+    if (byId) return byId;
+  }
+  if (agentName?.trim()) {
+    const q = agentName.trim().toLowerCase();
+    const all = db2.prepare(`SELECT * FROM agents WHERE organization_id = ?${enabledClause} ORDER BY created_at DESC`).all(organizationId);
+    return all.find((a) => String(a.name || "").toLowerCase() === q) || all.find((a) => String(a.name || "").toLowerCase().includes(q));
+  }
+  return void 0;
+}
+function isOwnerOrAdmin(role) {
+  return role === "owner" || role === "admin";
+}
+async function resolveGhlCredentialsSafe(deps) {
+  if (deps.resolveGhlTokenFn) {
+    try {
+      const creds = await deps.resolveGhlTokenFn(deps.organizationId);
+      return { ok: true, ...creds };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : "GoHighLevel is not configured yet."
+      };
+    }
+  }
+  const row = deps.db.prepare(
+    "SELECT auth_mode, location_id, pit_token, oauth_access_token FROM ghl_integrations WHERE organization_id = ?"
+  ).get(deps.organizationId);
+  const locationId = String(row?.location_id || "").trim();
+  const token = row?.auth_mode === "oauth" ? String(row?.oauth_access_token || row?.pit_token || "").trim() : String(row?.pit_token || row?.oauth_access_token || "").trim();
+  if (!locationId || !token) {
+    return {
+      ok: false,
+      error: "GoHighLevel external API v2 is not configured yet (Location ID and PIT Token or OAuth token are required). Native Local-First Business Hub CRM remains active."
+    };
+  }
+  return {
+    ok: true,
+    token,
+    locationId,
+    authMode: row?.auth_mode === "oauth" ? "oauth" : "pit"
+  };
+}
+async function executeWorkspaceToolCall(name, args, deps, collectedActions) {
+  const { db: db2, organizationId, userId, userRole, runTaskFn, generateFn, auditFn, uidFn, nowFn } = deps;
+  switch (name) {
+    case "navigate_to_page": {
+      const rawBusinessSection = String(args.businessSection || "").trim().toLowerCase();
+      const rawNativeSubTab = String(args.nativeSubTab || "").trim().toLowerCase();
+      const rawGhlPanel = String(args.ghlPanel || "").trim().toLowerCase();
+      const hasBusinessSub = VALID_BUSINESS_SECTIONS.has(rawBusinessSection) || VALID_NATIVE_SUBTABS.has(rawNativeSubTab) || VALID_GHL_PANELS.has(rawGhlPanel);
+      const rawTab = String(args.tab || (hasBusinessSub ? "business" : "work")).trim().toLowerCase();
+      const tab = hasBusinessSub ? "business" : VALID_TABS.has(rawTab) ? rawTab : "work";
+      const splitView = typeof args.splitView === "boolean" ? args.splitView : void 0;
+      const activePane = args.activePane === "A" || args.activePane === "B" ? args.activePane : void 0;
+      const businessSection = VALID_BUSINESS_SECTIONS.has(rawBusinessSection) ? rawBusinessSection : VALID_GHL_PANELS.has(rawGhlPanel) ? "ghl" : VALID_NATIVE_SUBTABS.has(rawNativeSubTab) ? "native" : void 0;
+      const nativeSubTab = VALID_NATIVE_SUBTABS.has(rawNativeSubTab) ? rawNativeSubTab : void 0;
+      const ghlPanel = VALID_GHL_PANELS.has(rawGhlPanel) ? rawGhlPanel : void 0;
+      collectedActions.push({
+        type: "navigate",
+        tab,
+        splitView,
+        activePane,
+        ...businessSection ? { businessSection } : {},
+        ...nativeSubTab ? { nativeSubTab } : {},
+        ...ghlPanel ? { ghlPanel } : {}
+      });
+      return {
+        ok: true,
+        navigatedTo: tab,
+        ...businessSection ? { businessSection } : {},
+        ...nativeSubTab ? { nativeSubTab } : {},
+        ...ghlPanel ? { ghlPanel } : {},
+        splitView,
+        activePane
+      };
+    }
+    case "fill_form": {
+      const targetRaw = String(args.target || "agent").trim();
+      const targetRouteMap = {
+        agent: { tab: "agents" },
+        task: { tab: "tasks" },
+        memory: { tab: "memory" },
+        workflow: { tab: "workflows" },
+        council: { tab: "council" },
+        chat_prompt: { tab: "chat" },
+        work_prompt: { tab: "work" },
+        bh_contact: { tab: "business", businessSection: "native", nativeSubTab: "crm" },
+        bh_deal: { tab: "business", businessSection: "native", nativeSubTab: "crm" },
+        bh_invoice: { tab: "business", businessSection: "native", nativeSubTab: "commerce" },
+        bh_connection: { tab: "business", businessSection: "native", nativeSubTab: "comms" },
+        ghl_config: { tab: "business", businessSection: "ghl" },
+        ghl_contact: { tab: "business", businessSection: "ghl", ghlPanel: "contacts" },
+        ghl_deal: { tab: "business", businessSection: "ghl", ghlPanel: "opportunities" },
+        ghl_message: { tab: "business", businessSection: "ghl", ghlPanel: "conversations" }
+      };
+      const route = targetRouteMap[targetRaw] || { tab: "agents" };
+      const fields = {};
+      for (const key of [
+        "name",
+        "role",
+        "provider",
+        "model",
+        "pluginIds",
+        "title",
+        "description",
+        "agentName",
+        "content",
+        "scope",
+        "prompt",
+        "firstName",
+        "lastName",
+        "company",
+        "email",
+        "phone",
+        "tags",
+        "dealName",
+        "monetaryValue",
+        "contactId",
+        "pipelineId",
+        "quantity",
+        "unitPrice",
+        "discount",
+        "accountConfig",
+        "authMode",
+        "locationId",
+        "oauthClientId",
+        "messageType",
+        "subject",
+        "body"
+      ]) {
+        if (args[key] !== void 0) {
+          fields[key] = args[key];
+        }
+      }
+      if (targetRaw === "task" && typeof args.agentName === "string") {
+        const matched = findAgent(db2, organizationId, void 0, args.agentName, true);
+        if (matched) {
+          fields.agentId = String(matched.id);
+        }
+      }
+      collectedActions.push({
+        type: "navigate",
+        tab: route.tab,
+        ...route.businessSection ? { businessSection: route.businessSection } : {},
+        ...route.nativeSubTab ? { nativeSubTab: route.nativeSubTab } : {},
+        ...route.ghlPanel ? { ghlPanel: route.ghlPanel } : {}
+      });
+      collectedActions.push({
+        type: "fill_form",
+        target: targetRaw in targetRouteMap ? targetRaw : "agent",
+        fields
+      });
+      return {
+        ok: true,
+        openedTab: route.tab,
+        ...route.businessSection ? { businessSection: route.businessSection } : {},
+        ...route.nativeSubTab ? { nativeSubTab: route.nativeSubTab } : {},
+        ...route.ghlPanel ? { ghlPanel: route.ghlPanel } : {},
+        target: targetRaw,
+        filledFields: Object.keys(fields)
+      };
+    }
+    case "create_agent": {
+      if (!isOwnerOrAdmin(userRole)) {
+        return { ok: false, error: "Administrator or owner role required to create agents." };
+      }
+      const agentName = String(args.name || "").trim();
+      const role = String(args.role || "").trim();
+      if (agentName.length < 2 || role.length < 2) {
+        return { ok: false, error: "Agent name and role/description must each be at least 2 characters." };
+      }
+      const provider = VALID_PROVIDERS.has(String(args.provider || "gemini").toLowerCase()) ? String(args.provider || "gemini").toLowerCase() : "gemini";
+      const model = String(args.model || "").trim() || DEFAULT_MODELS[provider];
+      const pluginIds = parsePluginList(args.pluginIds);
+      const agentId = uidFn();
+      db2.prepare(
+        "INSERT INTO agents (id, organization_id, name, role, provider, model, enabled, created_at, plugin_ids) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)"
+      ).run(
+        agentId,
+        organizationId,
+        agentName.slice(0, 80),
+        role.slice(0, 2e3),
+        provider,
+        model.slice(0, 120),
+        nowFn(),
+        JSON.stringify(pluginIds)
+      );
+      auditFn(organizationId, userId, "agent.created", {
+        agentId,
+        pluginIds,
+        via: "workspace_tool"
+      });
+      collectedActions.push({ type: "refresh_data", scope: "agents" });
+      if (args.openPage) {
+        collectedActions.push({ type: "navigate", tab: "agents" });
+      }
+      return { ok: true, agent: { id: agentId, name: agentName, role, provider, model, pluginIds } };
+    }
+    case "update_agent": {
+      if (!isOwnerOrAdmin(userRole)) {
+        return { ok: false, error: "Administrator or owner role required to update agents." };
+      }
+      const existing = findAgent(
+        db2,
+        organizationId,
+        typeof args.agentId === "string" ? args.agentId : void 0,
+        typeof args.matchName === "string" ? args.matchName : typeof args.name === "string" ? args.name : void 0
+      );
+      if (!existing) {
+        return { ok: false, error: "Agent not found in this workspace." };
+      }
+      const nextName = typeof args.name === "string" && args.name.trim().length >= 2 ? args.name.trim().slice(0, 80) : String(existing.name);
+      const nextRole = typeof args.role === "string" && args.role.trim().length >= 2 ? args.role.trim().slice(0, 2e3) : String(existing.role);
+      const nextProvider = typeof args.provider === "string" && VALID_PROVIDERS.has(args.provider.toLowerCase()) ? args.provider.toLowerCase() : String(existing.provider);
+      const nextModel = typeof args.model === "string" && args.model.trim() ? args.model.trim().slice(0, 120) : String(existing.model);
+      const nextEnabled = typeof args.enabled === "boolean" ? Number(args.enabled) : Number(existing.enabled);
+      const nextPlugins = args.pluginIds !== void 0 ? JSON.stringify(parsePluginList(args.pluginIds)) : String(existing.plugin_ids || "[]");
+      db2.prepare(
+        "UPDATE agents SET name = ?, role = ?, provider = ?, model = ?, enabled = ?, plugin_ids = ? WHERE id = ? AND organization_id = ?"
+      ).run(
+        nextName,
+        nextRole,
+        nextProvider,
+        nextModel,
+        nextEnabled,
+        nextPlugins,
+        String(existing.id),
+        organizationId
+      );
+      auditFn(organizationId, userId, "agent.updated", {
+        agentId: existing.id,
+        via: "workspace_tool"
+      });
+      collectedActions.push({ type: "refresh_data", scope: "agents" });
+      if (args.openPage) {
+        collectedActions.push({ type: "navigate", tab: "agents" });
+      }
+      return { ok: true, id: existing.id, name: nextName, role: nextRole, enabled: Boolean(nextEnabled) };
+    }
+    case "delete_agent": {
+      if (!isOwnerOrAdmin(userRole)) {
+        return { ok: false, error: "Administrator or owner role required to delete agents." };
+      }
+      const existing = findAgent(
+        db2,
+        organizationId,
+        typeof args.agentId === "string" ? args.agentId : void 0,
+        typeof args.matchName === "string" ? args.matchName : void 0
+      );
+      if (!existing) {
+        return { ok: false, error: "Agent not found." };
+      }
+      const removeTx = db2.transaction(() => {
+        db2.prepare("UPDATE tasks SET agent_id = NULL WHERE agent_id = ? AND organization_id = ?").run(
+          String(existing.id),
+          organizationId
+        );
+        db2.prepare(
+          "UPDATE pipeline_runs SET agent_id = NULL WHERE agent_id = ? AND organization_id = ?"
+        ).run(String(existing.id), organizationId);
+        db2.prepare("DELETE FROM agents WHERE id = ? AND organization_id = ?").run(
+          String(existing.id),
+          organizationId
+        );
+      });
+      removeTx();
+      auditFn(organizationId, userId, "agent.deleted", {
+        agentId: existing.id,
+        name: existing.name,
+        via: "workspace_tool"
+      });
+      collectedActions.push({ type: "refresh_data", scope: "agents" });
+      return { ok: true, deletedAgentName: existing.name };
+    }
+    case "create_task": {
+      const title = String(args.title || "").trim();
+      const description = String(args.description || "").trim();
+      if (title.length < 2 || description.length < 2) {
+        return { ok: false, error: "Task title and description must each be at least 2 characters." };
+      }
+      let assignedAgent = findAgent(
+        db2,
+        organizationId,
+        typeof args.agentId === "string" ? args.agentId : void 0,
+        typeof args.agentName === "string" ? args.agentName : void 0,
+        true
+      );
+      if (!assignedAgent && args.runNow) {
+        assignedAgent = db2.prepare(
+          "SELECT * FROM agents WHERE organization_id = ? AND enabled = 1 ORDER BY created_at DESC LIMIT 1"
+        ).get(organizationId);
+      }
+      const taskId = uidFn();
+      db2.prepare(
+        "INSERT INTO tasks VALUES (?, ?, ?, ?, ?, 'queued', NULL, NULL, ?, ?, ?)"
+      ).run(
+        taskId,
+        organizationId,
+        assignedAgent ? String(assignedAgent.id) : null,
+        title.slice(0, 160),
+        description.slice(0, 12e3),
+        userId,
+        nowFn(),
+        nowFn()
+      );
+      db2.prepare("INSERT INTO task_events VALUES (?, ?, 'created', ?, ?)").run(
+        uidFn(),
+        taskId,
+        JSON.stringify({ status: "queued", via: "workspace_tool" }),
+        nowFn()
+      );
+      auditFn(organizationId, userId, "task.created", { taskId, via: "workspace_tool" });
+      let runResult = null;
+      let runError = null;
+      if (args.runNow && assignedAgent) {
+        try {
+          await runTaskFn(taskId, organizationId, userId);
+          runResult = db2.prepare("SELECT id, title, status, result, error FROM tasks WHERE id = ?").get(taskId);
+        } catch (err) {
+          runError = err instanceof Error ? err.message : String(err);
+        }
+      }
+      collectedActions.push({ type: "refresh_data", scope: "tasks" });
+      if (args.openPage) {
+        collectedActions.push({ type: "navigate", tab: "tasks" });
+      }
+      return {
+        ok: true,
+        taskId,
+        title,
+        assignedAgent: assignedAgent ? assignedAgent.name : null,
+        ranImmediately: Boolean(runResult),
+        taskRecord: runResult,
+        ...runError ? { runError } : {}
+      };
+    }
+    case "save_memory": {
+      const content = String(args.content || "").trim();
+      if (!content) {
+        return { ok: false, error: "Memory content cannot be empty." };
+      }
+      const scope = args.scope === "private" ? "private" : "shared";
+      const memoryId = uidFn();
+      db2.prepare("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+        memoryId,
+        organizationId,
+        userId,
+        scope,
+        content.slice(0, 2e4),
+        JSON.stringify({ via: "workspace_tool" }),
+        nowFn()
+      );
+      db2.prepare("INSERT INTO memory_search VALUES (?, ?, ?)").run(
+        memoryId,
+        organizationId,
+        content.slice(0, 2e4)
+      );
+      auditFn(organizationId, userId, "memory.created", {
+        memoryId,
+        scope,
+        via: "workspace_tool"
+      });
+      collectedActions.push({ type: "refresh_data", scope: "memories" });
+      if (args.openPage) {
+        collectedActions.push({ type: "navigate", tab: "memory" });
+      }
+      return { ok: true, memoryId, scope };
+    }
+    case "search_memory": {
+      const q = String(args.query || "").trim();
+      const terms = q.replace(/[^\p{L}\p{N}\s_-]/gu, " ").trim().split(/\s+/).filter(Boolean);
+      if (!terms.length) {
+        return { ok: true, results: [] };
+      }
+      const match = terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(" OR ");
+      const results = db2.prepare(
+        `SELECT m.id, m.content, m.scope, m.created_at
+           FROM memory_search s JOIN memories m ON m.id = s.memory_id
+           WHERE s.organization_id = ? AND memory_search MATCH ?
+             AND (m.scope = 'shared' OR m.user_id = ?)
+           ORDER BY rank LIMIT 15`
+      ).all(organizationId, match, userId);
+      return { ok: true, results };
+    }
+    case "create_workflow": {
+      if (!isOwnerOrAdmin(userRole)) {
+        return { ok: false, error: "Administrator or owner role required to create workflows." };
+      }
+      const wfName = String(args.name || "").trim();
+      const rawSteps = Array.isArray(args.steps) ? args.steps : [];
+      if (wfName.length < 2 || rawSteps.length === 0) {
+        return { ok: false, error: "Workflow needs a name and at least 1 step." };
+      }
+      const fallbackAgent = db2.prepare(
+        "SELECT * FROM agents WHERE organization_id = ? AND enabled = 1 ORDER BY created_at DESC LIMIT 1"
+      ).get(organizationId);
+      const resolvedSteps = [];
+      for (const rawStep of rawSteps.slice(0, 30)) {
+        const s = rawStep;
+        const matched = findAgent(
+          db2,
+          organizationId,
+          typeof s.agentId === "string" ? s.agentId : void 0,
+          typeof s.agentName === "string" ? s.agentName : void 0,
+          true
+        ) || fallbackAgent;
+        if (!matched) {
+          return {
+            ok: false,
+            error: "Workflow requires at least one enabled agent first. Create an agent first."
+          };
+        }
+        resolvedSteps.push({
+          type: "agent_task",
+          agentId: String(matched.id),
+          title: String(s.title || "Step").trim().slice(0, 160),
+          description: String(s.description || s.title || "Execute step").trim().slice(0, 12e3)
+        });
+      }
+      const workflowId = uidFn();
+      db2.prepare("INSERT INTO workflows VALUES (?, ?, ?, ?, 1, ?)").run(
+        workflowId,
+        organizationId,
+        wfName.slice(0, 100),
+        JSON.stringify(resolvedSteps),
+        nowFn()
+      );
+      auditFn(organizationId, userId, "workflow.created", {
+        workflowId,
+        via: "workspace_tool"
+      });
+      collectedActions.push({ type: "refresh_data", scope: "workflows" });
+      if (args.openPage) {
+        collectedActions.push({ type: "navigate", tab: "workflows" });
+      }
+      return { ok: true, workflowId, name: wfName, steps: resolvedSteps.length };
+    }
+    case "run_council": {
+      const councilPrompt = String(args.prompt || "").trim();
+      if (!councilPrompt) {
+        return { ok: false, error: "Council prompt is required." };
+      }
+      const requested = Array.isArray(args.agentNamesOrIds) ? args.agentNamesOrIds.map(String) : [];
+      let chosenAgents = [];
+      for (const token of requested) {
+        const found = findAgent(db2, organizationId, token, token, true);
+        if (found && !chosenAgents.some((a) => a.id === found.id)) {
+          chosenAgents.push(found);
+        }
+      }
+      if (chosenAgents.length < 2) {
+        chosenAgents = db2.prepare(
+          "SELECT * FROM agents WHERE organization_id = ? AND enabled = 1 ORDER BY created_at DESC LIMIT 4"
+        ).all(organizationId);
+      }
+      if (chosenAgents.length < 2) {
+        return {
+          ok: false,
+          error: "At least 2 enabled agents are needed to run an Agent Council."
+        };
+      }
+      const results = [];
+      for (const agent of chosenAgents) {
+        try {
+          const answer = await generateFn({
+            provider: String(agent.provider),
+            model: String(agent.model),
+            systemInstruction: `You are ${String(agent.name)}. Role: ${String(agent.role)}`,
+            prompt: `Analyze this request independently:
+
+${councilPrompt}`
+          });
+          results.push({ agentId: String(agent.id), agent: String(agent.name), answer });
+        } catch (err) {
+          results.push({
+            agentId: String(agent.id),
+            agent: String(agent.name),
+            answer: `[Agent unavailable: ${err instanceof Error ? err.message : String(err)}]`
+          });
+        }
+      }
+      let synthesis = "";
+      try {
+        synthesis = await generateFn({
+          provider: String(chosenAgents[0].provider),
+          model: String(chosenAgents[0].model),
+          prompt: `Synthesize these independent agent analyses cleanly:
+
+${JSON.stringify(results)}`
+        });
+      } catch {
+        synthesis = results.map((r) => `${r.agent}: ${r.answer}`).join("\n\n");
+      }
+      auditFn(organizationId, userId, "council.completed", {
+        agents: chosenAgents.length,
+        via: "workspace_tool"
+      });
+      if (args.openPage) {
+        collectedActions.push({ type: "navigate", tab: "council" });
+      }
+      return { ok: true, agentCount: chosenAgents.length, synthesis, results };
+    }
+    case "open_conversation": {
+      const convId = typeof args.conversationId === "string" ? args.conversationId.trim() : "";
+      const query = typeof args.titleQuery === "string" ? args.titleQuery.trim().toLowerCase() : "";
+      const target = args.target === "work" ? "work" : "chat";
+      let found;
+      if (convId) {
+        found = db2.prepare(
+          "SELECT id, title FROM conversations WHERE id = ? AND organization_id = ? AND user_id = ?"
+        ).get(convId, organizationId, userId);
+      }
+      if (!found) {
+        const list = db2.prepare(
+          "SELECT id, title FROM conversations WHERE organization_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 50"
+        ).all(organizationId, userId);
+        if (query) {
+          found = list.find((c) => c.title.toLowerCase().includes(query));
+        } else {
+          found = list[0];
+        }
+      }
+      if (!found) {
+        return { ok: false, error: "No matching saved conversation was found." };
+      }
+      collectedActions.push({ type: "navigate", tab: target });
+      collectedActions.push({
+        type: "open_conversation",
+        target,
+        conversationId: found.id,
+        title: found.title
+      });
+      return { ok: true, openedConversationId: found.id, title: found.title, target };
+    }
+    case "update_plan": {
+      if (!isOwnerOrAdmin(userRole)) {
+        return { ok: false, error: "Administrator or owner role required to update plan." };
+      }
+      const plan = String(args.plan || "").trim();
+      if (!VALID_PLANS.has(plan)) {
+        return { ok: false, error: `Invalid plan "${plan}".` };
+      }
+      db2.prepare("UPDATE organizations SET plan = ? WHERE id = ?").run(plan, organizationId);
+      auditFn(organizationId, userId, "billing.plan_updated", {
+        plan,
+        via: "workspace_tool"
+      });
+      collectedActions.push({ type: "refresh_data", scope: "plan" });
+      if (args.openPage) {
+        collectedActions.push({ type: "navigate", tab: "pricing" });
+      }
+      return { ok: true, plan };
+    }
+    case "set_brand_voice": {
+      if (!isOwnerOrAdmin(userRole)) {
+        return { ok: false, error: "Administrator or owner role required to update brand voice." };
+      }
+      const brandVoice = String(args.brandVoice || "").trim().slice(0, 4e3);
+      db2.prepare("UPDATE organizations SET brand_voice = ? WHERE id = ?").run(
+        brandVoice,
+        organizationId
+      );
+      auditFn(organizationId, userId, "brand_voice.updated", {
+        length: brandVoice.length,
+        via: "workspace_tool"
+      });
+      collectedActions.push({ type: "refresh_data", scope: "admin" });
+      if (args.openPage) {
+        collectedActions.push({ type: "navigate", tab: "admin" });
+      }
+      return { ok: true, brandVoice };
+    }
+    case "inspect_gohighlevel_and_crm": {
+      const search = typeof args.search === "string" ? args.search.trim().toLowerCase() : "";
+      const ghlRow = db2.prepare(
+        `SELECT auth_mode, location_id, location_name, last_tested_at, last_test_status, last_test_message,
+                  (pit_token != '') AS has_pit,
+                  (oauth_access_token != '') AS has_oauth,
+                  (oauth_client_id != '') AS has_client_id,
+                  (webhook_secret != '') AS has_webhook
+           FROM ghl_integrations WHERE organization_id = ?`
+      ).get(organizationId);
+      const checklistRows = db2.prepare("SELECT item_key, checked, note, updated_at FROM ghl_checklist_state WHERE organization_id = ?").all(organizationId);
+      const checkedMap = new Map(checklistRows.map((r) => [r.item_key, r]));
+      const completedItems = GHL_CORE_CHECKLIST.filter((i) => checkedMap.get(i.key)?.checked === 1).map(
+        (i) => ({ key: i.key, label: i.label, group: i.group })
+      );
+      const pendingItems = GHL_CORE_CHECKLIST.filter((i) => checkedMap.get(i.key)?.checked !== 1).slice(0, 18).map((i) => ({ key: i.key, label: i.label, group: i.group }));
+      let contactsSql = "SELECT id, first_name, last_name, company, email, phone, status, tags, created_at FROM bh_contacts WHERE tenant_org_id = ?";
+      const contactsParams = [organizationId];
+      if (search) {
+        contactsSql += " AND LOWER(COALESCE(first_name,'') || ' ' || COALESCE(last_name,'') || ' ' || COALESCE(company,'') || ' ' || COALESCE(email,'')) LIKE ?";
+        contactsParams.push(`%${search}%`);
+      }
+      contactsSql += " ORDER BY created_at DESC LIMIT 20";
+      const contacts = db2.prepare(contactsSql).all(...contactsParams);
+      const pipelines = db2.prepare("SELECT id, name, is_default FROM bh_pipelines WHERE tenant_org_id = ? ORDER BY created_at DESC LIMIT 10").all(organizationId);
+      const deals = db2.prepare(
+        `SELECT d.id, d.name, d.value, d.status, s.name AS stage_name, p.name AS pipeline_name
+           FROM bh_deals d
+           LEFT JOIN bh_pipeline_stages s ON s.id = d.stage_id
+           LEFT JOIN bh_pipelines p ON p.id = d.pipeline_id
+           WHERE d.tenant_org_id = ?
+           ORDER BY d.created_at DESC LIMIT 20`
+      ).all(organizationId);
+      const ghlConfigured = Boolean((ghlRow?.has_pit || ghlRow?.has_oauth) && ghlRow?.location_id);
+      let liveGhl = null;
+      if (args.fetchLiveGhl && ghlConfigured) {
+        const creds = await resolveGhlCredentialsSafe(deps);
+        if (creds.ok) {
+          try {
+            const [cRes, pRes, oRes] = await Promise.all([
+              listGhlContacts(creds.token, creds.locationId, search || void 0, 10),
+              listGhlPipelines(creds.token, creds.locationId),
+              searchGhlOpportunities(creds.token, creds.locationId, { query: search || void 0, limit: 10 })
+            ]);
+            liveGhl = {
+              contactsCount: cRes.contacts?.length || 0,
+              contacts: (cRes.contacts || []).slice(0, 10),
+              pipelines: (pRes.pipelines || []).slice(0, 10),
+              opportunities: (oRes.opportunities || []).slice(0, 10)
+            };
+          } catch (err) {
+            liveGhl = { error: err instanceof Error ? err.message : "Failed querying live GoHighLevel API" };
+          }
+        }
+      }
+      return {
+        ok: true,
+        businessHubAccess: deps.hasBusinessHubAccess !== false,
+        gohighlevel: {
+          configured: true,
+          externalConfigured: ghlConfigured,
+          mode: ghlConfigured ? "external" : "local",
+          authMode: ghlRow?.auth_mode || "pit",
+          locationId: ghlRow?.location_id || "local-ghl-prototype",
+          locationName: ghlRow?.location_name || "Local GoHighLevel Prototype",
+          hasPitToken: Boolean(ghlRow?.has_pit),
+          hasOAuthToken: Boolean(ghlRow?.has_oauth),
+          hasOAuthClientId: Boolean(ghlRow?.has_client_id),
+          hasWebhookSecret: Boolean(ghlRow?.has_webhook),
+          lastTestStatus: ghlConfigured ? ghlRow?.last_test_status || "unconfigured" : "local_active",
+          lastTestMessage: ghlRow?.last_test_message || "Open-source local GoHighLevel prototype engine active (zero API keys required).",
+          lastTestedAt: ghlRow?.last_tested_at || null,
+          checklistCompleted: completedItems.length,
+          checklistTotal: GHL_CORE_CHECKLIST.length,
+          completedItems,
+          pendingItemsSample: pendingItems,
+          ...liveGhl ? { liveGhl } : {}
+        },
+        nativeCrm: {
+          contactsCount: contacts.length,
+          contacts,
+          pipelines,
+          dealsCount: deals.length,
+          deals
+        }
+      };
+    }
+    case "create_crm_contact": {
+      if (deps.hasBusinessHubAccess === false) {
+        return {
+          ok: false,
+          error: "Business & CRM Hub requires an unlocked Business Hub entitlement or Growth/Enterprise plan."
+        };
+      }
+      const firstName = String(args.firstName || "").trim().slice(0, 100);
+      const lastName = String(args.lastName || "").trim().slice(0, 100);
+      if (!firstName && !lastName) {
+        return { ok: false, error: "A first or last name is required for CRM contacts." };
+      }
+      const company = String(args.company || "").trim().slice(0, 200);
+      const email = String(args.email || "").trim().toLowerCase().slice(0, 320);
+      const phone = String(args.phone || "").trim().slice(0, 80);
+      const status = ["lead", "qualified", "customer", "archived"].includes(String(args.status || "")) ? String(args.status) : "lead";
+      const tags = Array.isArray(args.tags) ? args.tags.map((t) => String(t).trim().slice(0, 60)).filter(Boolean).slice(0, 15) : [];
+      const contactId = uidFn();
+      const ts = nowFn();
+      db2.prepare(
+        `INSERT INTO bh_contacts
+         (id, tenant_org_id, organization_id, first_name, last_name, company, email, phone, title, source, status, tags, custom_fields, notes, created_at, updated_at)
+         VALUES (?, ?, NULL, ?, ?, ?, ?, ?, '', 'native', ?, ?, '{}', '', ?, ?)`
+      ).run(contactId, organizationId, firstName, lastName, company, email, phone, status, JSON.stringify(tags), ts, ts);
+      db2.prepare(
+        `INSERT INTO bh_audit_log
+         (id, tenant_org_id, organization_id, actor_id, action, resource_type, resource_id, details, created_at)
+         VALUES (?, ?, NULL, ?, 'create', 'contact', ?, ?, ?)`
+      ).run(uidFn(), organizationId, userId, contactId, JSON.stringify({ via: "workspace_tool" }), ts);
+      auditFn(organizationId, userId, "bh.contact_created", { contactId, via: "workspace_tool" });
+      let ghlSync = { attempted: false };
+      if (args.syncToGhl && isOwnerOrAdmin(userRole)) {
+        const creds = await resolveGhlCredentialsSafe(deps);
+        if (creds.ok) {
+          try {
+            const ghlCreated = await createGhlContact(creds.token, creds.locationId, {
+              firstName,
+              lastName: lastName || void 0,
+              email: email || void 0,
+              phone: phone || void 0,
+              companyName: company || void 0,
+              tags
+            });
+            ghlSync = { attempted: true, ok: true, ghlContact: ghlCreated.contact || ghlCreated };
+          } catch (err) {
+            ghlSync = {
+              attempted: true,
+              ok: false,
+              error: err instanceof Error ? err.message : "GoHighLevel sync failed"
+            };
+          }
+        } else {
+          ghlSync = { attempted: true, ok: false, error: creds.error };
+        }
+      }
+      collectedActions.push({ type: "refresh_data", scope: "business" });
+      if (args.openPage) {
+        collectedActions.push({
+          type: "navigate",
+          tab: "business",
+          businessSection: "native",
+          nativeSubTab: "crm"
+        });
+      }
+      return {
+        ok: true,
+        contact: { id: contactId, firstName, lastName, company, email, phone, status, tags },
+        ghlSync
+      };
+    }
+    case "create_crm_opportunity": {
+      if (deps.hasBusinessHubAccess === false) {
+        return {
+          ok: false,
+          error: "Business & CRM Hub requires an unlocked Business Hub entitlement or Growth/Enterprise plan."
+        };
+      }
+      const dealName = String(args.name || "").trim().slice(0, 200);
+      if (!dealName) {
+        return { ok: false, error: "Deal/opportunity name is required." };
+      }
+      const value = Math.max(0, Number(args.value || 0) || 0);
+      const status = ["open", "won", "lost"].includes(String(args.status || "")) ? String(args.status) : "open";
+      const ts = nowFn();
+      let contactId = null;
+      if (typeof args.contactId === "string" && args.contactId.trim()) {
+        const row = db2.prepare("SELECT id FROM bh_contacts WHERE id = ? AND tenant_org_id = ?").get(args.contactId.trim(), organizationId);
+        if (row) contactId = row.id;
+      } else if (typeof args.contactName === "string" && args.contactName.trim()) {
+        const q = args.contactName.trim().toLowerCase();
+        const contacts = db2.prepare("SELECT id, first_name, last_name, email FROM bh_contacts WHERE tenant_org_id = ? ORDER BY created_at DESC LIMIT 50").all(organizationId);
+        const match = contacts.find(
+          (c) => `${c.first_name} ${c.last_name} ${c.email || ""}`.toLowerCase().includes(q)
+        );
+        if (match) contactId = match.id;
+      }
+      let pipelineRow;
+      if (typeof args.pipelineName === "string" && args.pipelineName.trim()) {
+        const pQ = args.pipelineName.trim().toLowerCase();
+        const allPipes = db2.prepare("SELECT id, name FROM bh_pipelines WHERE tenant_org_id = ? ORDER BY created_at DESC").all(organizationId);
+        pipelineRow = allPipes.find((p) => p.name.toLowerCase().includes(pQ));
+      }
+      if (!pipelineRow) {
+        pipelineRow = db2.prepare("SELECT id, name FROM bh_pipelines WHERE tenant_org_id = ? ORDER BY is_default DESC, created_at DESC LIMIT 1").get(organizationId);
+      }
+      let stageRow;
+      if (!pipelineRow) {
+        const newPipeId = uidFn();
+        const defaultPipeName = typeof args.pipelineName === "string" && args.pipelineName.trim() ? args.pipelineName.trim().slice(0, 160) : "Sales Pipeline";
+        const stageNames = ["New Lead", "Qualified", "Proposal", "Negotiation", "Won", "Lost"];
+        db2.transaction(() => {
+          db2.prepare(
+            "INSERT INTO bh_pipelines (id, tenant_org_id, organization_id, name, description, is_default, created_at) VALUES (?, ?, NULL, ?, '', 1, ?)"
+          ).run(newPipeId, organizationId, defaultPipeName, ts);
+          stageNames.forEach((stName, idx) => {
+            const stId = uidFn();
+            db2.prepare(
+              "INSERT INTO bh_pipeline_stages (id, pipeline_id, name, position, probability, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+            ).run(stId, newPipeId, stName, idx, idx === stageNames.length - 1 ? 0 : idx * 25, ts);
+            if (idx === 0) stageRow = { id: stId, name: stName };
+          });
+        })();
+        pipelineRow = { id: newPipeId, name: defaultPipeName };
+      } else {
+        stageRow = db2.prepare("SELECT id, name FROM bh_pipeline_stages WHERE pipeline_id = ? ORDER BY position ASC LIMIT 1").get(pipelineRow.id);
+      }
+      const dealId = uidFn();
+      db2.prepare(
+        `INSERT INTO bh_deals
+         (id, tenant_org_id, organization_id, contact_id, pipeline_id, stage_id, name, description, value, currency, status, expected_close_date, custom_fields, created_at, updated_at)
+         VALUES (?, ?, NULL, ?, ?, ?, ?, '', ?, 'USD', ?, NULL, '{}', ?, ?)`
+      ).run(dealId, organizationId, contactId, pipelineRow.id, stageRow?.id || null, dealName, value, status, ts, ts);
+      db2.prepare(
+        `INSERT INTO bh_audit_log
+         (id, tenant_org_id, organization_id, actor_id, action, resource_type, resource_id, details, created_at)
+         VALUES (?, ?, NULL, ?, 'create', 'deal', ?, ?, ?)`
+      ).run(uidFn(), organizationId, userId, dealId, JSON.stringify({ via: "workspace_tool" }), ts);
+      auditFn(organizationId, userId, "bh.deal_created", { dealId, via: "workspace_tool" });
+      collectedActions.push({ type: "refresh_data", scope: "business" });
+      if (args.openPage) {
+        collectedActions.push({
+          type: "navigate",
+          tab: "business",
+          businessSection: "native",
+          nativeSubTab: "crm"
+        });
+      }
+      return {
+        ok: true,
+        deal: {
+          id: dealId,
+          name: dealName,
+          value,
+          status,
+          pipelineName: pipelineRow.name,
+          stageName: stageRow?.name || null,
+          contactId
+        }
+      };
+    }
+    case "update_ghl_checklist": {
+      if (deps.hasBusinessHubAccess === false) {
+        return {
+          ok: false,
+          error: "Business & CRM Hub requires an unlocked Business Hub entitlement."
+        };
+      }
+      const key = String(args.key || "").trim();
+      if (!VALID_CHECKLIST_KEYS.has(key)) {
+        return {
+          ok: false,
+          error: `Unknown GHL checklist key "${key}". Valid keys include: ${GHL_CORE_CHECKLIST.slice(0, 12).map((i) => i.key).join(", ")}.`
+        };
+      }
+      const checked = Boolean(args.checked);
+      const note = String(args.note || "").trim().slice(0, 500);
+      const ts = nowFn();
+      db2.prepare(
+        `INSERT INTO ghl_checklist_state (organization_id, item_key, checked, note, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(organization_id, item_key) DO UPDATE SET
+           checked = excluded.checked,
+           note = excluded.note,
+           updated_at = excluded.updated_at`
+      ).run(organizationId, key, checked ? 1 : 0, note, ts);
+      auditFn(organizationId, userId, "ghl.checklist_updated", { key, checked, via: "workspace_tool" });
+      collectedActions.push({ type: "refresh_data", scope: "business" });
+      if (args.openPage) {
+        collectedActions.push({
+          type: "navigate",
+          tab: "business",
+          businessSection: "checklist"
+        });
+      }
+      return { ok: true, key, checked, note };
+    }
+    case "manage_ghl_crm": {
+      if (deps.hasBusinessHubAccess === false) {
+        return {
+          ok: false,
+          error: "Business & CRM Hub requires an unlocked Business Hub entitlement."
+        };
+      }
+      const action = String(args.action || "").trim();
+      const summarizePage = (p) => ({
+        id: p.id,
+        name: p.name,
+        slug: p.slug,
+        pageType: p.pageType,
+        status: p.status,
+        headline: p.headline,
+        ctaLabel: p.ctaLabel,
+        captureLeads: p.captureLeads,
+        livePath: p.livePath,
+        visits: p.visits,
+        submissions: p.submissions,
+        updatedAt: p.updatedAt
+      });
+      if (action === "list_pages") {
+        const pages = listLocalGhlPages(db2, organizationId, {
+          q: typeof args.query === "string" ? args.query : void 0,
+          pageType: typeof args.pageType === "string" ? args.pageType : void 0
+        });
+        if (args.openPage === true) {
+          collectedActions.push({
+            type: "navigate",
+            tab: "business",
+            businessSection: "ghl",
+            ghlPanel: "sites"
+          });
+        }
+        return {
+          ok: true,
+          mode: "local",
+          pages: pages.map(summarizePage)
+        };
+      }
+      if (action === "create_page") {
+        const templateRaw = typeof args.templateId === "string" ? args.templateId : "";
+        const validTemplates = /* @__PURE__ */ new Set([
+          "security-audit-funnel",
+          "consulting-landing-page",
+          "product-launch-waitlist"
+        ]);
+        const templateId = validTemplates.has(templateRaw) ? templateRaw : void 0;
+        const created = createLocalGhlPage(
+          db2,
+          organizationId,
+          {
+            templateId,
+            name: typeof args.name === "string" ? args.name : void 0,
+            slug: typeof args.slug === "string" ? args.slug : void 0,
+            pageType: args.pageType === "website" ? "website" : args.pageType === "funnel" ? "funnel" : void 0,
+            status: args.status === "draft" ? "draft" : "published",
+            headline: typeof args.headline === "string" ? args.headline : void 0,
+            subheadline: typeof args.subheadline === "string" ? args.subheadline : void 0,
+            ctaLabel: typeof args.ctaLabel === "string" ? args.ctaLabel : void 0,
+            primaryColor: typeof args.primaryColor === "string" ? args.primaryColor : void 0,
+            captureLeads: typeof args.captureLeads === "boolean" ? args.captureLeads : void 0,
+            customHtml: typeof args.customHtml === "string" ? args.customHtml : void 0
+          },
+          uidFn,
+          nowFn
+        );
+        auditFn(organizationId, userId, "ghl.page_created", {
+          pageId: created.id,
+          slug: created.slug,
+          status: created.status,
+          via: "workspace_tool"
+        });
+        collectedActions.push({ type: "refresh_data", scope: "business" });
+        if (args.openPage !== false) {
+          collectedActions.push({
+            type: "navigate",
+            tab: "business",
+            businessSection: "ghl",
+            ghlPanel: "sites"
+          });
+        }
+        return { ok: true, mode: "local", page: summarizePage(created) };
+      }
+      if (action === "update_page" || action === "publish_page") {
+        const pageId = String(args.pageId || "").trim();
+        if (!pageId) {
+          return { ok: false, error: "pageId is required for update_page / publish_page." };
+        }
+        const updated = updateLocalGhlPage(
+          db2,
+          organizationId,
+          pageId,
+          {
+            name: typeof args.name === "string" ? args.name : void 0,
+            slug: typeof args.slug === "string" ? args.slug : void 0,
+            pageType: args.pageType === "website" ? "website" : args.pageType === "funnel" ? "funnel" : void 0,
+            status: action === "publish_page" ? "published" : args.status === "draft" || args.status === "published" ? args.status : void 0,
+            headline: typeof args.headline === "string" ? args.headline : void 0,
+            subheadline: typeof args.subheadline === "string" ? args.subheadline : void 0,
+            ctaLabel: typeof args.ctaLabel === "string" ? args.ctaLabel : void 0,
+            primaryColor: typeof args.primaryColor === "string" ? args.primaryColor : void 0,
+            captureLeads: typeof args.captureLeads === "boolean" ? args.captureLeads : void 0,
+            customHtml: typeof args.customHtml === "string" ? args.customHtml : void 0
+          },
+          nowFn
+        );
+        if (!updated) {
+          return { ok: false, error: "Page not found." };
+        }
+        auditFn(organizationId, userId, action === "publish_page" ? "ghl.page_published" : "ghl.page_updated", {
+          pageId: updated.id,
+          slug: updated.slug,
+          status: updated.status,
+          via: "workspace_tool"
+        });
+        collectedActions.push({ type: "refresh_data", scope: "business" });
+        if (args.openPage !== false) {
+          collectedActions.push({
+            type: "navigate",
+            tab: "business",
+            businessSection: "ghl",
+            ghlPanel: "sites"
+          });
+        }
+        return { ok: true, mode: "local", page: summarizePage(updated) };
+      }
+      if (action === "delete_page") {
+        const pageId = String(args.pageId || "").trim();
+        if (!pageId) {
+          return { ok: false, error: "pageId is required for delete_page." };
+        }
+        const deleted = deleteLocalGhlPage(db2, organizationId, pageId);
+        if (!deleted) {
+          return { ok: false, error: "Page not found." };
+        }
+        auditFn(organizationId, userId, "ghl.page_deleted", { pageId, via: "workspace_tool" });
+        collectedActions.push({ type: "refresh_data", scope: "business" });
+        return { ok: true, mode: "local", deletedPageId: pageId };
+      }
+      const creds = await resolveGhlCredentialsSafe(deps);
+      if (!creds.ok) {
+        switch (action) {
+          case "test_connection": {
+            const pipelines = ensureDefaultLocalGhlPipeline(db2, organizationId, uidFn, nowFn);
+            const calendars = ensureDefaultLocalCalendars(db2, organizationId, uidFn, nowFn);
+            collectedActions.push({ type: "refresh_data", scope: "business" });
+            return {
+              ok: true,
+              connected: true,
+              mode: "local",
+              locationId: "local-ghl-prototype",
+              locationName: "Local GoHighLevel Prototype",
+              pipelinesCount: pipelines.length,
+              calendarsCount: calendars.length
+            };
+          }
+          case "list_contacts": {
+            const contacts = listLocalGhlContacts(
+              db2,
+              organizationId,
+              typeof args.query === "string" ? args.query : void 0,
+              30
+            );
+            return { ok: true, mode: "local", contacts };
+          }
+          case "create_contact": {
+            const contact = createLocalGhlContact(
+              db2,
+              organizationId,
+              userId,
+              {
+                firstName: typeof args.firstName === "string" ? args.firstName : void 0,
+                lastName: typeof args.lastName === "string" ? args.lastName : void 0,
+                email: typeof args.email === "string" ? args.email : void 0,
+                phone: typeof args.phone === "string" ? args.phone : void 0,
+                companyName: typeof args.companyName === "string" ? args.companyName : void 0
+              },
+              uidFn,
+              nowFn
+            );
+            collectedActions.push({ type: "refresh_data", scope: "business" });
+            return { ok: true, mode: "local", contact };
+          }
+          case "list_pipelines": {
+            const pipelines = ensureDefaultLocalGhlPipeline(db2, organizationId, uidFn, nowFn);
+            return { ok: true, mode: "local", pipelines };
+          }
+          case "list_opportunities": {
+            ensureDefaultLocalGhlPipeline(db2, organizationId, uidFn, nowFn);
+            const opportunities = listLocalGhlOpportunities(db2, organizationId, {
+              query: typeof args.query === "string" ? args.query : void 0,
+              pipelineId: typeof args.pipelineId === "string" ? args.pipelineId : void 0,
+              limit: 30
+            });
+            return { ok: true, mode: "local", opportunities };
+          }
+          case "create_opportunity": {
+            const oppName = String(args.name || "").trim();
+            if (!oppName) {
+              return { ok: false, error: "Opportunity name is required." };
+            }
+            const opportunity = createLocalGhlOpportunity(
+              db2,
+              organizationId,
+              userId,
+              {
+                pipelineId: typeof args.pipelineId === "string" ? args.pipelineId : void 0,
+                contactId: typeof args.contactId === "string" ? args.contactId : void 0,
+                name: oppName,
+                monetaryValue: typeof args.monetaryValue === "number" ? args.monetaryValue : void 0
+              },
+              uidFn,
+              nowFn
+            );
+            collectedActions.push({ type: "refresh_data", scope: "business" });
+            return { ok: true, mode: "local", opportunity };
+          }
+          case "list_conversations": {
+            const conversations = listLocalGhlConversations(
+              db2,
+              organizationId,
+              typeof args.query === "string" ? args.query : void 0,
+              30
+            );
+            return { ok: true, mode: "local", conversations };
+          }
+          case "send_message": {
+            const contactId = String(args.contactId || "").trim();
+            const message = String(args.message || "").trim();
+            const messageType = args.messageType === "SMS" ? "SMS" : "Email";
+            if (!contactId || !message) {
+              return { ok: false, error: "contactId and message are required to send a GHL message." };
+            }
+            const sent = sendLocalGhlMessage(
+              db2,
+              organizationId,
+              userId,
+              {
+                type: messageType,
+                contactId,
+                subject: messageType === "Email" ? String(args.subject || "ARTEX Update") : void 0,
+                message
+              },
+              uidFn,
+              nowFn
+            );
+            collectedActions.push({ type: "refresh_data", scope: "business" });
+            return { ok: true, mode: "local", sent };
+          }
+          case "list_calendars": {
+            const calendars = ensureDefaultLocalCalendars(db2, organizationId, uidFn, nowFn);
+            return { ok: true, mode: "local", calendars };
+          }
+          case "list_invoices": {
+            const invoices = listLocalGhlInvoices(db2, organizationId, 30);
+            return { ok: true, mode: "local", invoices };
+          }
+          default:
+            return { ok: false, error: `Unsupported GoHighLevel action "${action}".` };
+        }
+      }
+      try {
+        switch (action) {
+          case "test_connection": {
+            const loc = await fetchGhlLocation(creds.token, creds.locationId);
+            const locObj = loc.location || loc;
+            const locName = typeof locObj.name === "string" && locObj.name || typeof locObj.companyName === "string" && locObj.companyName || creds.locationId;
+            db2.prepare(
+              "UPDATE ghl_integrations SET location_name = ?, last_tested_at = ?, last_test_status = 'connected', last_test_message = ?, updated_at = ? WHERE organization_id = ?"
+            ).run(locName, nowFn(), `Connected to ${locName} via AI workspace tool`, nowFn(), organizationId);
+            collectedActions.push({ type: "refresh_data", scope: "business" });
+            return { ok: true, connected: true, mode: "external", locationId: creds.locationId, locationName: locName };
+          }
+          case "list_contacts": {
+            const res = await listGhlContacts(
+              creds.token,
+              creds.locationId,
+              typeof args.query === "string" ? args.query : void 0,
+              20
+            );
+            return { ok: true, mode: "external", contacts: res.contacts || [] };
+          }
+          case "create_contact": {
+            const res = await createGhlContact(creds.token, creds.locationId, {
+              firstName: typeof args.firstName === "string" ? args.firstName : void 0,
+              lastName: typeof args.lastName === "string" ? args.lastName : void 0,
+              email: typeof args.email === "string" ? args.email : void 0,
+              phone: typeof args.phone === "string" ? args.phone : void 0,
+              companyName: typeof args.companyName === "string" ? args.companyName : void 0
+            });
+            collectedActions.push({ type: "refresh_data", scope: "business" });
+            return { ok: true, mode: "external", contact: res.contact || res };
+          }
+          case "list_pipelines": {
+            const res = await listGhlPipelines(creds.token, creds.locationId);
+            return { ok: true, mode: "external", pipelines: res.pipelines || [] };
+          }
+          case "list_opportunities": {
+            const res = await searchGhlOpportunities(creds.token, creds.locationId, {
+              query: typeof args.query === "string" ? args.query : void 0,
+              pipelineId: typeof args.pipelineId === "string" ? args.pipelineId : void 0,
+              limit: 20
+            });
+            return { ok: true, mode: "external", opportunities: res.opportunities || [] };
+          }
+          case "create_opportunity": {
+            const pipelineId = String(args.pipelineId || "").trim();
+            const contactId = String(args.contactId || "").trim();
+            const oppName = String(args.name || "").trim();
+            if (!pipelineId || !contactId || !oppName) {
+              return {
+                ok: false,
+                error: "pipelineId, contactId, and name are required to create a GoHighLevel opportunity."
+              };
+            }
+            const res = await createGhlOpportunity(creds.token, creds.locationId, {
+              pipelineId,
+              contactId,
+              name: oppName,
+              monetaryValue: typeof args.monetaryValue === "number" ? args.monetaryValue : void 0
+            });
+            collectedActions.push({ type: "refresh_data", scope: "business" });
+            return { ok: true, mode: "external", opportunity: res.opportunity || res };
+          }
+          case "list_conversations": {
+            const res = await searchGhlConversations(
+              creds.token,
+              creds.locationId,
+              typeof args.query === "string" ? args.query : void 0,
+              20
+            );
+            return { ok: true, mode: "external", conversations: res.conversations || [] };
+          }
+          case "send_message": {
+            const contactId = String(args.contactId || "").trim();
+            const message = String(args.message || "").trim();
+            const type = args.messageType === "SMS" ? "SMS" : "Email";
+            if (!contactId || !message) {
+              return { ok: false, error: "contactId and message are required to send a GHL message." };
+            }
+            const res = await sendGhlMessage(creds.token, {
+              type,
+              contactId,
+              subject: type === "Email" ? String(args.subject || "ARTEX Update") : void 0,
+              message
+            });
+            collectedActions.push({ type: "refresh_data", scope: "business" });
+            return { ok: true, mode: "external", sent: res };
+          }
+          case "list_calendars": {
+            const calendars = ensureDefaultLocalCalendars(db2, organizationId, uidFn, nowFn);
+            return { ok: true, mode: "local", calendars };
+          }
+          case "list_invoices": {
+            const invoices = listLocalGhlInvoices(db2, organizationId, 30);
+            return { ok: true, mode: "local", invoices };
+          }
+          default:
+            return { ok: false, error: `Unsupported GoHighLevel action "${action}".` };
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : "GoHighLevel API call failed"
+        };
+      }
+    }
+    default:
+      return { ok: false, error: `Unknown tool: ${name}` };
+  }
+}
+function extractGeminiTurnText(response) {
+  const direct = (response.text || "").trim();
+  if (direct) return direct;
+  const parts = response.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return "";
+  return parts.filter((p) => {
+    const partObj = p;
+    return partObj.thought !== true && typeof partObj.text === "string";
+  }).map((p) => String(p.text)).join("").trim();
+}
+function buildThinkingConfigForCandidate(candidateModel, voiceMode) {
+  if (!voiceMode) return {};
+  if (candidateModel === "gemini-4-hydrogen" || candidateModel === "gemini-4-neon") {
+    return { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } };
+  }
+  if (candidateModel === "gemini-3.1-flash-lite-preview" || candidateModel === "gemini-3.1-flash-lite" || candidateModel === "gemini-3.6-flash") {
+    return { thinkingConfig: { thinkingBudget: 0 } };
+  }
+  return {};
+}
+async function runGeminiWorkspaceAgentTurn({
+  ai,
+  withGeminiRetry: withGeminiRetry2,
+  db: db2,
+  organizationId,
+  userId,
+  userRole,
+  hasBusinessHubAccess = true,
+  resolveGhlTokenFn,
+  model,
+  voiceMode = false,
+  prompt,
+  history,
+  systemInstruction,
+  inlineParts = [],
+  clientContext,
+  runTaskFn,
+  generateFn,
+  auditFn,
+  uidFn,
+  nowFn
+}) {
+  const workspaceSnapshot = buildWorkspaceSnapshotText(
+    db2,
+    organizationId,
+    userId,
+    clientContext
+  );
+  const voiceModeInstruction = voiceMode ? "LIVE VOICE MODE: Answer directly in clear, natural spoken sentences (1 to 3 concise sentences for everyday conversation) unless the user explicitly asks for deep detail or code. Avoid long markdown tables or filler." : "";
+  const fullSystemInstruction = [systemInstruction, workspaceSnapshot, voiceModeInstruction].filter(Boolean).join("\n\n");
+  const resolvedModel = model?.trim() || "gemini-4-hydrogen";
+  const defaultOrder = voiceMode ? [
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-flash-lite-latest",
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview"
+  ] : [
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-flash-lite-latest",
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview"
+  ];
+  const candidates = Array.from(new Set([resolvedModel, ...defaultOrder].filter(Boolean)));
+  const sanitizedHistory = history.filter((m) => typeof m.content === "string" && m.content.trim().length > 0).map((m) => ({
+    role: m.role === "assistant" ? "model" : "user",
+    parts: [{ text: m.content.trim() }]
+  }));
+  const contents = [
+    ...sanitizedHistory,
+    {
+      role: "user",
+      parts: [...inlineParts, { text: prompt }]
+    }
+  ];
+  const collectedActions = [];
+  let usedModel = resolvedModel;
+  let finalText = "";
+  for (let round = 0; round < 6; round++) {
+    const response = await withGeminiRetry2(
+      candidates,
+      async (candidateModel, abortSignal) => {
+        usedModel = candidateModel;
+        const resp = await ai.models.generateContent({
+          model: candidateModel,
+          contents,
+          config: {
+            ...abortSignal ? { abortSignal } : {},
+            systemInstruction: fullSystemInstruction,
+            tools: [{ functionDeclarations: WORKSPACE_FUNCTION_DECLARATIONS }],
+            ...buildThinkingConfigForCandidate(candidateModel, voiceMode)
+          }
+        });
+        const hasCalls = Array.isArray(resp.functionCalls) && resp.functionCalls.length > 0;
+        if (!hasCalls && !extractGeminiTurnText(resp)) {
+          const finishReason = resp.candidates?.[0]?.finishReason || "EMPTY";
+          throw new Error(`EMPTY_GEMINI_RESPONSE (${finishReason})`);
+        }
+        return resp;
+      }
+    ).catch(async () => {
+      const fallbackResp = await withGeminiRetry2(
+        candidates,
+        async (candidateModel, abortSignal) => {
+          usedModel = candidateModel;
+          const resp = await ai.models.generateContent({
+            model: candidateModel,
+            contents,
+            config: {
+              ...abortSignal ? { abortSignal } : {},
+              systemInstruction: fullSystemInstruction,
+              ...buildThinkingConfigForCandidate(candidateModel, voiceMode)
+            }
+          });
+          if (!extractGeminiTurnText(resp)) {
+            throw new Error("EMPTY_GEMINI_RESPONSE");
+          }
+          return resp;
+        }
+      );
+      return fallbackResp;
+    });
+    const calls = response.functionCalls;
+    if (!calls || calls.length === 0) {
+      finalText = extractGeminiTurnText(response);
+      break;
+    }
+    const modelContent = response.candidates?.[0]?.content;
+    if (modelContent) {
+      contents.push(modelContent);
+    } else {
+      contents.push({
+        role: "model",
+        parts: calls.map((fc) => ({
+          functionCall: { name: fc.name || "", args: fc.args || {} }
+        }))
+      });
+    }
+    const toolResponseParts = [];
+    for (const call of calls) {
+      const fnName = call.name || "";
+      const fnArgs = call.args || {};
+      const result = await executeWorkspaceToolCall(
+        fnName,
+        fnArgs,
+        {
+          db: db2,
+          organizationId,
+          userId,
+          userRole,
+          hasBusinessHubAccess,
+          resolveGhlTokenFn,
+          runTaskFn,
+          generateFn,
+          auditFn,
+          uidFn,
+          nowFn
+        },
+        collectedActions
+      );
+      toolResponseParts.push({
+        functionResponse: {
+          name: fnName,
+          ...call.id ? { id: call.id } : {},
+          response: result
+        }
+      });
+    }
+    contents.push({
+      role: "user",
+      parts: toolResponseParts
+    });
+  }
+  if (!finalText) {
+    finalText = collectedActions.length > 0 ? "Done \u2014 I updated your workspace and saved the changes." : "I'm ready. Let me know what you'd like to do next.";
+  }
+  return {
+    answer: finalText,
+    actions: collectedActions,
+    usedModel
+  };
+}
+
 // server/businessOps.ts
-import crypto2 from "node:crypto";
+import crypto3 from "node:crypto";
 import Stripe from "stripe";
 function cleanStr(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -2940,12 +5006,12 @@ function computeContractSignatureSeal(params) {
     organizationId: params.organizationId,
     title: params.title,
     clientName: params.clientName,
-    termsSha256: crypto2.createHash("sha256").update(params.termsMarkdown).digest("hex"),
+    termsSha256: crypto3.createHash("sha256").update(params.termsMarkdown).digest("hex"),
     signerName: params.signerName,
     signerEmail: params.signerEmail.toLowerCase(),
     signedAt: params.signedAt
   });
-  return crypto2.createHash("sha256").update(canonical).digest("hex");
+  return crypto3.createHash("sha256").update(canonical).digest("hex");
 }
 function escapeXml(value) {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
@@ -3134,7 +5200,7 @@ async function pullRecentStripePaidSessions(secretKey) {
 }
 
 // server/businessHub.ts
-import crypto3, {
+import crypto4, {
   createCipheriv,
   createDecipheriv,
   createHash,
@@ -3142,6 +5208,315 @@ import crypto3, {
   timingSafeEqual
 } from "node:crypto";
 import express from "express";
+
+// src/shared/businessHubNative.ts
+var NativeBusinessHubCRM = class {
+  constructor() {
+    this.contacts = /* @__PURE__ */ new Map();
+    this.opportunities = /* @__PURE__ */ new Map();
+    this.conversations = /* @__PURE__ */ new Map();
+    this.pipelines = /* @__PURE__ */ new Map();
+    this.mode = "LOCAL_FIRST";
+    this.capabilities = {
+      contacts: true,
+      contactManagement: true,
+      customFields: true,
+      tags: true,
+      pipelines: true,
+      opportunities: true,
+      conversations: true,
+      automation: true,
+      workflows: true,
+      appointments: true,
+      internalMessaging: true,
+      invoicing: true,
+      reporting: true,
+      permissions: true,
+      auditLogs: true,
+      externalSync: false
+    };
+  }
+  // CONTACTS
+  createContact(data) {
+    const now2 = (/* @__PURE__ */ new Date()).toISOString();
+    const contact = {
+      ...data,
+      tags: Array.isArray(data.tags) ? [...data.tags] : [],
+      customFields: data.customFields ? { ...data.customFields } : {},
+      id: crypto.randomUUID(),
+      createdAt: now2,
+      updatedAt: now2
+    };
+    this.contacts.set(contact.id, contact);
+    return contact;
+  }
+  hydrateContact(contact) {
+    this.contacts.set(contact.id, contact);
+    return contact;
+  }
+  getContacts() {
+    return [...this.contacts.values()];
+  }
+  getContact(id) {
+    return this.contacts.get(id);
+  }
+  updateContact(id, updates) {
+    const existing = this.contacts.get(id);
+    if (!existing) {
+      throw new Error("Contact not found");
+    }
+    const updated = {
+      ...existing,
+      ...updates,
+      id,
+      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    this.contacts.set(id, updated);
+    return updated;
+  }
+  deleteContact(id) {
+    return this.contacts.delete(id);
+  }
+  // OPPORTUNITIES
+  createOpportunity(data) {
+    if (!this.contacts.has(data.contactId)) {
+      throw new Error("Associated contact not found");
+    }
+    const now2 = (/* @__PURE__ */ new Date()).toISOString();
+    const opportunity = {
+      ...data,
+      id: crypto.randomUUID(),
+      createdAt: now2,
+      updatedAt: now2
+    };
+    this.opportunities.set(opportunity.id, opportunity);
+    return opportunity;
+  }
+  hydrateOpportunity(opportunity) {
+    this.opportunities.set(opportunity.id, opportunity);
+    return opportunity;
+  }
+  getOpportunities() {
+    return [...this.opportunities.values()];
+  }
+  // PIPELINES
+  createPipeline(data) {
+    this.pipelines.set(data.id, data);
+    return data;
+  }
+  getPipelines() {
+    return [...this.pipelines.values()];
+  }
+  // CONVERSATIONS
+  createConversation(data) {
+    const conversation = {
+      ...data,
+      messages: Array.isArray(data.messages) ? [...data.messages] : [],
+      id: crypto.randomUUID()
+    };
+    this.conversations.set(conversation.id, conversation);
+    return conversation;
+  }
+  hydrateConversation(conversation) {
+    this.conversations.set(conversation.id, conversation);
+    return conversation;
+  }
+  getConversations() {
+    return [...this.conversations.values()];
+  }
+  // DASHBOARD
+  getDashboard() {
+    return {
+      contacts: this.contacts.size,
+      opportunities: this.opportunities.size,
+      conversations: this.conversations.size,
+      pipelines: this.pipelines.size,
+      mode: this.mode,
+      capabilities: this.capabilities
+    };
+  }
+};
+var integrationRegistry = {
+  gohighlevel: {
+    name: "GoHighLevel Compatible CRM",
+    status: "ACTIVE",
+    requiredCredentials: [],
+    nativeEngine: true,
+    externalConnection: "OPTIONAL",
+    detail: "Local reverse-engineered GoHighLevel CRM engine active (zero API keys required)."
+  },
+  twilio: {
+    name: "Phone and SMS",
+    status: "LOCAL_MODE",
+    requiredCredentials: [],
+    nativeSimulation: true
+  },
+  resend: {
+    name: "Email Delivery",
+    status: "LOCAL_MODE",
+    requiredCredentials: [],
+    nativeDrafting: true
+  },
+  stripe: {
+    name: "Payment Processing & Paygate",
+    status: "ACTIVE",
+    requiredCredentials: [],
+    nativeInvoices: true,
+    nativePaywall: true
+  },
+  ollama: {
+    name: "Local AI",
+    status: "LOCAL_MODE",
+    requiredCredentials: [],
+    localOnly: true
+  },
+  gemini: {
+    name: "Gemini",
+    status: "ACTIVE"
+  },
+  firestore: {
+    name: "Cross Device Synchronization",
+    status: "LOCAL_MODE",
+    requiredCredentials: [],
+    localStorage: true
+  },
+  microphone: {
+    name: "Browser Voice",
+    status: "ACTIVE",
+    requiredCredentials: [],
+    browserPermission: true
+  }
+};
+function getBusinessHubReadiness(overrides) {
+  const merged = {};
+  Object.keys(integrationRegistry).forEach(
+    (key) => {
+      merged[key] = {
+        ...integrationRegistry[key],
+        ...overrides?.[key] ?? {}
+      };
+    }
+  );
+  return {
+    application: "READY",
+    crm: "ACTIVE",
+    operatingMode: "LOCAL_FIRST",
+    integrations: merged,
+    blockingIntegrations: [],
+    startupBlocked: false,
+    nativeServicesAvailable: true,
+    externalConnectionsOptional: true
+  };
+}
+var BusinessHubConnectionManager = class {
+  constructor(store) {
+    this.store = store;
+  }
+  async saveConfiguration(provider, settings) {
+    const cleanProvider = provider.trim().toLowerCase();
+    if (!cleanProvider) {
+      throw new Error("PROVIDER_REQUIRED");
+    }
+    const sanitized = {};
+    for (const [key, rawVal] of Object.entries(settings || {})) {
+      const k = key.trim();
+      const v = typeof rawVal === "string" ? rawVal.trim() : "";
+      if (k && v) {
+        sanitized[k] = v;
+      }
+    }
+    const keysPresent = Object.keys(sanitized);
+    if (keysPresent.length === 0) {
+      throw new Error("CONFIGURATION_SETTINGS_REQUIRED");
+    }
+    await this.store.save(cleanProvider, sanitized);
+    return {
+      provider: cleanProvider,
+      configured: true,
+      status: "ACTIVE",
+      keysPresent,
+      credentialsExposed: false
+    };
+  }
+  async getStatus(provider) {
+    const cleanProvider = provider.trim().toLowerCase();
+    if (!cleanProvider) {
+      return {
+        provider: cleanProvider,
+        configured: false,
+        status: "PENDING_CONNECTION",
+        keysPresent: [],
+        credentialsExposed: false
+      };
+    }
+    const existing = await this.store.get(cleanProvider);
+    const keysPresent = existing ? Object.entries(existing).filter(([, val]) => typeof val === "string" && val.trim().length > 0).map(([k]) => k) : [];
+    const configured = keysPresent.length > 0;
+    const fallbackStatus = cleanProvider === "gohighlevel" || cleanProvider === "stripe" ? "ACTIVE" : "LOCAL_MODE";
+    return {
+      provider: cleanProvider,
+      configured,
+      status: configured ? "ACTIVE" : fallbackStatus,
+      keysPresent,
+      credentialsExposed: false
+    };
+  }
+};
+var OptionalExternalSync = class {
+  constructor(crm, adapter) {
+    this.crm = crm;
+    this.adapter = adapter;
+  }
+  async sync() {
+    if (!this.adapter) {
+      const localRecordCount = this.crm.getContacts().length + this.crm.getOpportunities().length + this.crm.getPipelines().length + this.crm.getConversations().length;
+      return {
+        success: true,
+        mode: "LOCAL_SYNCED",
+        externalSync: "LOCAL_ENGINE_ACTIVE",
+        synced: localRecordCount,
+        failed: 0,
+        applicationBlocked: false
+      };
+    }
+    try {
+      const contacts = this.crm.getContacts();
+      const result = await this.adapter.syncContacts(contacts);
+      const synced = Number(result?.synced || 0);
+      const failed = Number(result?.failed || 0);
+      return {
+        success: failed === 0,
+        mode: "EXTERNAL_SYNCED",
+        externalSync: failed === 0 ? "SYNCED" : "PARTIAL",
+        synced,
+        failed,
+        applicationBlocked: false,
+        ...result.errors?.length ? { error: result.errors[0] } : {}
+      };
+    } catch (err) {
+      return {
+        success: false,
+        mode: "LOCAL_SYNCED",
+        externalSync: "RETRY_PENDING",
+        synced: 0,
+        failed: this.crm.getContacts().length,
+        applicationBlocked: false,
+        error: err instanceof Error ? err.message : "EXTERNAL_SYNC_FAILED"
+      };
+    }
+  }
+};
+var BUSINESS_HUB_RULES = Object.freeze({
+  startupNeverBlocked: true,
+  externalCredentialsRequired: false,
+  localFirstCRM: true,
+  storeCredentialsEncryptedServerSide: true,
+  neverStoreSecretsInClientStorageOrGit: true,
+  preserveExistingDatabaseAndAuth: true,
+  reconnectWithoutDataLoss: true
+});
+
+// server/businessHub.ts
 var UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 var cleanText = (value, max = 1e4) => typeof value === "string" ? value.trim().slice(0, max) : "";
 var numberValue = (value, fallback = 0) => {
@@ -3156,7 +5531,7 @@ var safeEqual = (a, b) => {
   return aa.length === bb.length && timingSafeEqual(aa, bb);
 };
 var nowIso = () => (/* @__PURE__ */ new Date()).toISOString();
-var newUuid = () => crypto3.randomUUID();
+var newUuid = () => crypto4.randomUUID();
 function safeJsonParse(raw, fallback) {
   if (typeof raw !== "string" || !raw.trim()) return fallback;
   try {
@@ -4992,15 +7367,453 @@ function createBusinessHubRouter(db2, options) {
     schedulerInterval
   );
   schedulerTimer2.unref?.();
+  const SUPPORTED_CONNECTION_PROVIDERS = /* @__PURE__ */ new Set([
+    "gohighlevel",
+    "ghl",
+    "stripe",
+    "twilio",
+    "resend",
+    "ollama",
+    "gemini",
+    "firestore"
+  ]);
+  const normalizeProviderKey = (raw) => {
+    const clean = cleanText(raw, 40).toLowerCase();
+    return clean === "ghl" ? "gohighlevel" : clean;
+  };
+  const buildTenantConfigStore = (tenant, bhOrgId = null) => ({
+    async save(provider, settings) {
+      const normalized = normalizeProviderKey(provider);
+      if (!options.encryptionKey) {
+        throw new Error("VAULT_ENCRYPTION_KEY_NOT_CONFIGURED");
+      }
+      const cleanSettings = {};
+      for (const [k, v] of Object.entries(settings)) {
+        const cleanK = cleanText(k, 120);
+        const cleanV = typeof v === "string" ? v.trim().slice(0, 8e3) : "";
+        if (cleanK && cleanV) cleanSettings[cleanK] = cleanV;
+      }
+      const sealed = encryptVault(JSON.stringify(cleanSettings), options.encryptionKey);
+      const envelope = JSON.stringify({
+        __encryptedV1: true,
+        iv: sealed.iv.toString("base64"),
+        tag: sealed.tag.toString("base64"),
+        data: sealed.encrypted.toString("base64"),
+        keys: Object.keys(cleanSettings)
+      });
+      const ts = nowIso();
+      db2.prepare(
+        `INSERT INTO bh_integration_settings
+         (id, tenant_org_id, organization_id, provider, enabled, settings, updated_at)
+         VALUES (?, ?, ?, ?, 1, ?, ?)
+         ON CONFLICT (tenant_org_id, provider)
+         DO UPDATE SET enabled = 1, settings = excluded.settings, updated_at = excluded.updated_at`
+      ).run(newUuid(), tenant, bhOrgId, normalized, envelope, ts);
+    },
+    async get(provider) {
+      const normalized = normalizeProviderKey(provider);
+      const candidates = normalized === "gohighlevel" ? ["gohighlevel", "ghl"] : [normalized];
+      const placeholders = candidates.map(() => "?").join(", ");
+      const row = db2.prepare(
+        `SELECT settings FROM bh_integration_settings
+           WHERE tenant_org_id = ? AND provider IN (${placeholders}) AND enabled = 1
+           ORDER BY updated_at DESC LIMIT 1`
+      ).get(tenant, ...candidates);
+      if (!row?.settings) return null;
+      const parsed = safeJsonParse(row.settings, {});
+      if (parsed.__encryptedV1 === true && typeof parsed.data === "string") {
+        if (!options.encryptionKey) return null;
+        try {
+          const decrypted = decryptVault(
+            Buffer.from(parsed.data, "base64"),
+            Buffer.from(String(parsed.iv || ""), "base64"),
+            Buffer.from(String(parsed.tag || ""), "base64"),
+            options.encryptionKey
+          );
+          const inner = safeJsonParse(decrypted, {});
+          return Object.keys(inner).length > 0 ? inner : null;
+        } catch {
+          return null;
+        }
+      }
+      const legacyOut = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === "string" && v.trim()) {
+          legacyOut[k] = v.trim();
+        }
+      }
+      return Object.keys(legacyOut).length > 0 ? legacyOut : null;
+    }
+  });
+  const getStoredProviderKeys = (tenant, provider) => {
+    const candidates = provider === "gohighlevel" ? ["gohighlevel", "ghl"] : [provider];
+    const placeholders = candidates.map(() => "?").join(", ");
+    const row = db2.prepare(
+      `SELECT enabled, settings FROM bh_integration_settings
+         WHERE tenant_org_id = ? AND provider IN (${placeholders})
+         ORDER BY updated_at DESC LIMIT 1`
+    ).get(tenant, ...candidates);
+    if (!row || !row.enabled) return [];
+    const parsed = safeJsonParse(row.settings, {});
+    if (Array.isArray(parsed.keys)) {
+      return parsed.keys.filter((k) => typeof k === "string" && k.length > 0);
+    }
+    return Object.entries(parsed).filter(([, v]) => typeof v === "string" && v.trim().length > 0).map(([k]) => k);
+  };
+  const hydrateTenantCRM = (tenant) => {
+    const crm = new NativeBusinessHubCRM();
+    const contactRows = db2.prepare("SELECT * FROM bh_contacts WHERE tenant_org_id = ? ORDER BY created_at DESC LIMIT 500").all(tenant);
+    for (const r of contactRows) {
+      const contact = {
+        id: String(r.id),
+        firstName: String(r.first_name || ""),
+        lastName: String(r.last_name || ""),
+        email: r.email ? String(r.email) : void 0,
+        phone: r.phone ? String(r.phone) : void 0,
+        company: r.company ? String(r.company) : void 0,
+        tags: safeJsonParse(r.tags, []),
+        customFields: safeJsonParse(r.custom_fields, {}),
+        createdAt: String(r.created_at),
+        updatedAt: String(r.updated_at)
+      };
+      crm.hydrateContact(contact);
+    }
+    const pipelineRows = db2.prepare("SELECT * FROM bh_pipelines WHERE tenant_org_id = ? ORDER BY created_at DESC LIMIT 100").all(tenant);
+    const stageStmt = db2.prepare(
+      "SELECT * FROM bh_pipeline_stages WHERE pipeline_id = ? ORDER BY position ASC"
+    );
+    for (const p of pipelineRows) {
+      const stages = stageStmt.all(String(p.id)).map((s) => ({
+        id: String(s.id),
+        name: String(s.name),
+        position: Number(s.position || 0)
+      }));
+      const pipeline = {
+        id: String(p.id),
+        name: String(p.name),
+        stages
+      };
+      crm.createPipeline(pipeline);
+    }
+    const dealRows = db2.prepare("SELECT * FROM bh_deals WHERE tenant_org_id = ? ORDER BY created_at DESC LIMIT 500").all(tenant);
+    for (const d of dealRows) {
+      const st = String(d.status || "open");
+      const normalizedStatus = st === "won" || st === "lost" ? st : "open";
+      const opp = {
+        id: String(d.id),
+        contactId: d.contact_id ? String(d.contact_id) : "",
+        name: String(d.name),
+        pipelineId: d.pipeline_id ? String(d.pipeline_id) : "",
+        stageId: d.stage_id ? String(d.stage_id) : "",
+        monetaryValue: Number(d.value || 0),
+        status: normalizedStatus,
+        createdAt: String(d.created_at),
+        updatedAt: String(d.updated_at)
+      };
+      crm.hydrateOpportunity(opp);
+    }
+    const commRows = db2.prepare("SELECT * FROM bh_communications WHERE tenant_org_id = ? ORDER BY created_at ASC LIMIT 500").all(tenant);
+    const convoMap = /* @__PURE__ */ new Map();
+    for (const c of commRows) {
+      const contactId = c.contact_id ? String(c.contact_id) : "unassigned";
+      const rawCh = String(c.channel || "internal");
+      const ch = rawCh === "email" || rawCh === "sms" ? rawCh : rawCh === "call" ? "phone" : rawCh === "chat" ? "chat" : "internal";
+      const key = `${contactId}::${ch}`;
+      let conv = convoMap.get(key);
+      if (!conv) {
+        conv = {
+          id: `conv_${key}`,
+          contactId,
+          channel: ch,
+          messages: []
+        };
+        convoMap.set(key, conv);
+      }
+      conv.messages.push({
+        id: String(c.id),
+        body: String(c.body || ""),
+        direction: c.direction === "inbound" ? "inbound" : "outbound",
+        timestamp: String(c.created_at)
+      });
+    }
+    for (const conv of convoMap.values()) {
+      crm.hydrateConversation(conv);
+    }
+    return crm;
+  };
+  router.get(
+    "/readiness",
+    asyncHandler((req, res) => {
+      const tenant = options.getTenantOrgId(req);
+      const externalStates = options.resolveProviderStates?.(req, tenant) ?? {};
+      const ghlKeys = getStoredProviderKeys(tenant, "gohighlevel");
+      const twilioKeys = getStoredProviderKeys(tenant, "twilio");
+      const resendKeys = getStoredProviderKeys(tenant, "resend");
+      const stripeKeys = getStoredProviderKeys(tenant, "stripe");
+      const ollamaKeys = getStoredProviderKeys(tenant, "ollama");
+      const geminiKeys = getStoredProviderKeys(tenant, "gemini");
+      const firestoreKeys = getStoredProviderKeys(tenant, "firestore");
+      const ghlActive = Boolean(externalStates.gohighlevelConnected || ghlKeys.length > 0);
+      const twilioActive = Boolean(externalStates.twilioConfigured || twilioKeys.length > 0);
+      const resendActive = Boolean(externalStates.resendConfigured || resendKeys.length > 0);
+      const stripeActive = Boolean(externalStates.stripeConfigured || stripeKeys.length > 0);
+      const ollamaActive = Boolean(externalStates.ollamaConfigured || ollamaKeys.length > 0);
+      const geminiActive = Boolean(options.isGeminiConfigured?.() || geminiKeys.length > 0);
+      const firestoreActive = Boolean(options.isFirestoreConfigured?.() || firestoreKeys.length > 0);
+      const overrides = {
+        gohighlevel: {
+          status: "ACTIVE",
+          configuredKeys: ghlKeys,
+          detail: ghlActive ? "Local-First Native CRM active + GoHighLevel external sync connected." : "Local reverse-engineered GoHighLevel engine active (zero API keys or tokens required)."
+        },
+        twilio: {
+          status: twilioActive ? "ACTIVE" : "LOCAL_MODE",
+          configuredKeys: twilioKeys
+        },
+        resend: {
+          status: resendActive ? "ACTIVE" : "LOCAL_MODE",
+          configuredKeys: resendKeys
+        },
+        stripe: {
+          status: "ACTIVE",
+          configuredKeys: stripeKeys
+        },
+        ollama: {
+          status: ollamaActive ? "ACTIVE" : "LOCAL_MODE",
+          configuredKeys: ollamaKeys
+        },
+        gemini: {
+          status: geminiActive ? "ACTIVE" : "LOCAL_MODE",
+          configuredKeys: geminiKeys
+        },
+        firestore: {
+          status: firestoreActive ? "ACTIVE" : "LOCAL_MODE",
+          configuredKeys: firestoreKeys
+        },
+        microphone: {
+          status: "ACTIVE"
+        }
+      };
+      const crm = hydrateTenantCRM(tenant);
+      const readiness = getBusinessHubReadiness(overrides);
+      res.json({
+        ...readiness,
+        crmDashboard: crm.getDashboard(),
+        rules: BUSINESS_HUB_RULES
+      });
+    })
+  );
+  router.get(
+    "/opportunities",
+    asyncHandler((req, res) => {
+      const tenant = options.getTenantOrgId(req);
+      const crm = hydrateTenantCRM(tenant);
+      res.json(crm.getOpportunities());
+    })
+  );
+  router.post(
+    "/opportunities",
+    asyncHandler((req, res) => {
+      const tenant = options.getTenantOrgId(req);
+      const name = cleanText(req.body?.name, 200);
+      if (!name) {
+        res.status(400).json({ error: "NAME_REQUIRED" });
+        return;
+      }
+      const id = newUuid();
+      const ts = nowIso();
+      const bhOrgId = ownOrgId(tenant, req.body?.organization_id);
+      const contactId = ownContactId(tenant, req.body?.contactId ?? req.body?.contact_id);
+      const pipelineId = ownPipelineId(tenant, req.body?.pipelineId ?? req.body?.pipeline_id);
+      const stageId = ownStageId(tenant, req.body?.stageId ?? req.body?.stage_id);
+      const monetaryValue = Math.max(0, numberValue(req.body?.monetaryValue ?? req.body?.value, 0));
+      const rawStatus = cleanText(req.body?.status, 30);
+      const status = rawStatus === "won" || rawStatus === "lost" ? rawStatus : "open";
+      db2.prepare(
+        `INSERT INTO bh_deals
+         (id, tenant_org_id, organization_id, contact_id, pipeline_id, stage_id, name, description, value, currency, status, expected_close_date, custom_fields, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, NULL, '{}', ?, ?)`
+      ).run(
+        id,
+        tenant,
+        bhOrgId,
+        contactId,
+        pipelineId,
+        stageId,
+        name,
+        cleanText(req.body?.description, 2e3),
+        monetaryValue,
+        status,
+        ts,
+        ts
+      );
+      audit2(req, tenant, bhOrgId, "create", "opportunity", id);
+      res.status(201).json({
+        id,
+        contactId: contactId || "",
+        name,
+        pipelineId: pipelineId || "",
+        stageId: stageId || "",
+        monetaryValue,
+        status,
+        createdAt: ts,
+        updatedAt: ts
+      });
+    })
+  );
+  router.get(
+    "/conversations",
+    asyncHandler((req, res) => {
+      const tenant = options.getTenantOrgId(req);
+      const crm = hydrateTenantCRM(tenant);
+      res.json(crm.getConversations());
+    })
+  );
+  router.post(
+    "/conversations",
+    asyncHandler((req, res) => {
+      const tenant = options.getTenantOrgId(req);
+      const contactId = ownContactId(tenant, req.body?.contactId ?? req.body?.contact_id);
+      const rawChannel = cleanText(req.body?.channel, 20) || "internal";
+      const channel = ["internal", "email", "sms", "phone", "chat"].includes(rawChannel) ? rawChannel : "internal";
+      const body = cleanText(req.body?.body, 2e4);
+      if (!body) {
+        res.status(400).json({ error: "MESSAGE_BODY_REQUIRED" });
+        return;
+      }
+      const dbChannel = channel === "phone" ? "call" : channel === "chat" ? "internal" : channel;
+      const direction = req.body?.direction === "inbound" ? "inbound" : "outbound";
+      const id = newUuid();
+      const ts = nowIso();
+      const bhOrgId = ownOrgId(tenant, req.body?.organization_id);
+      db2.prepare(
+        `INSERT INTO bh_communications
+         (id, tenant_org_id, organization_id, contact_id, channel, direction, subject, body, status, provider, metadata, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'logged', 'native', ?, ?)`
+      ).run(
+        id,
+        tenant,
+        bhOrgId,
+        contactId,
+        dbChannel,
+        direction,
+        cleanText(req.body?.subject, 300),
+        body,
+        JSON.stringify({ ghlCompatibleChannel: channel }),
+        ts
+      );
+      audit2(req, tenant, bhOrgId, "create", "conversation_message", id, { channel });
+      res.status(201).json({
+        id: `conv_${contactId || "unassigned"}::${channel}`,
+        contactId: contactId || "",
+        channel,
+        messages: [
+          {
+            id,
+            body,
+            direction,
+            timestamp: ts
+          }
+        ]
+      });
+    })
+  );
+  router.get(
+    "/connections/:provider/status",
+    asyncHandler(async (req, res) => {
+      const tenant = options.getTenantOrgId(req);
+      const rawProvider = cleanText(req.params.provider, 40).toLowerCase();
+      if (!SUPPORTED_CONNECTION_PROVIDERS.has(rawProvider)) {
+        res.status(400).json({ error: "UNSUPPORTED_PROVIDER" });
+        return;
+      }
+      const manager = new BusinessHubConnectionManager(buildTenantConfigStore(tenant));
+      const status = await manager.getStatus(normalizeProviderKey(rawProvider));
+      res.json({
+        ...status,
+        startupBlocked: false,
+        nativeFeaturesRemainAvailable: true
+      });
+    })
+  );
+  const handleSaveConnection = async (req, res) => {
+    if (options.canManageConnections && !options.canManageConnections(req)) {
+      res.status(403).json({ error: "Administrator permission required" });
+      return;
+    }
+    const tenant = options.getTenantOrgId(req);
+    const rawProvider = cleanText(req.params.provider || req.body?.provider, 40).toLowerCase();
+    if (!SUPPORTED_CONNECTION_PROVIDERS.has(rawProvider)) {
+      res.status(400).json({ error: "UNSUPPORTED_PROVIDER" });
+      return;
+    }
+    const rawSettings = req.body?.settings;
+    if (!rawSettings || typeof rawSettings !== "object" || Array.isArray(rawSettings)) {
+      res.status(400).json({ error: "INVALID_SETTINGS_OBJECT" });
+      return;
+    }
+    const settingsRecord = {};
+    for (const [k, v] of Object.entries(rawSettings)) {
+      if (typeof v === "string" && v.trim()) {
+        settingsRecord[k] = v.trim();
+      }
+    }
+    if (Object.keys(settingsRecord).length === 0) {
+      res.status(400).json({ error: "CONFIGURATION_SETTINGS_REQUIRED" });
+      return;
+    }
+    const bhOrgId = ownOrgId(tenant, req.body?.organization_id);
+    const store = buildTenantConfigStore(tenant, bhOrgId);
+    const manager = new BusinessHubConnectionManager(store);
+    const summary = await manager.saveConfiguration(normalizeProviderKey(rawProvider), settingsRecord);
+    audit2(req, tenant, bhOrgId, "configure", "connection", summary.provider, {
+      keysPresent: summary.keysPresent
+    });
+    res.json({
+      ...summary,
+      encryptedAtRest: true,
+      startupBlocked: false,
+      nativeFeaturesRemainAvailable: true
+    });
+  };
+  router.post("/connections", asyncHandler(handleSaveConnection));
+  router.put("/connections/:provider", asyncHandler(handleSaveConnection));
+  router.post(
+    "/sync",
+    asyncHandler(async (req, res) => {
+      const tenant = options.getTenantOrgId(req);
+      ensureDefaultLocalGhlPipeline(db2, tenant, newUuid, nowIso);
+      ensureDefaultLocalCalendars(db2, tenant, newUuid, nowIso);
+      const crm = hydrateTenantCRM(tenant);
+      const store = buildTenantConfigStore(tenant);
+      const adapter = options.createExternalCrmAdapter?.(req, tenant, store) ?? null;
+      const syncEngine = new OptionalExternalSync(crm, adapter);
+      const result = await syncEngine.sync();
+      audit2(req, tenant, null, "sync", "local_crm", "gohighlevel", {
+        mode: result.mode,
+        externalSync: result.externalSync,
+        synced: result.synced,
+        failed: result.failed
+      });
+      res.json({
+        ...result,
+        dashboard: crm.getDashboard(),
+        rules: BUSINESS_HUB_RULES
+      });
+    })
+  );
   router.get(
     "/integrations",
     asyncHandler((_req, res) => {
       res.json([
         { id: "native", name: "ARTEX Native Business Engine", status: "active", required: true },
-        { id: "ghl", name: "GoHighLevel Compatibility", status: "optional", required: false },
-        { id: "stripe", name: "Stripe", status: "optional", required: false },
-        { id: "twilio", name: "Twilio", status: "optional", required: false },
-        { id: "resend", name: "Resend", status: "optional", required: false }
+        { id: "ghl", name: "GoHighLevel Local CRM Prototype", status: "active", required: false },
+        { id: "stripe", name: "Paygate & Local Billing Engine", status: "active", required: false },
+        { id: "twilio", name: "Phone & SMS (Local Log)", status: "local_active", required: false },
+        { id: "resend", name: "Email Delivery (Local Log)", status: "local_active", required: false },
+        { id: "ollama", name: "Local Ollama AI", status: "local_active", required: false },
+        { id: "gemini", name: "Gemini", status: "active", required: false },
+        { id: "firestore", name: "Cross Device Synchronization", status: "active", required: false }
       ]);
     })
   );
@@ -5008,17 +7821,39 @@ function createBusinessHubRouter(db2, options) {
     "/integrations/:provider",
     asyncHandler((req, res) => {
       const tenant = options.getTenantOrgId(req);
-      const provider = cleanText(req.params.provider, 40);
+      const rawProvider = cleanText(req.params.provider, 40).toLowerCase();
+      const normalized = normalizeProviderKey(rawProvider);
       const row = db2.prepare(
-        "SELECT provider, enabled, settings, updated_at FROM bh_integration_settings WHERE tenant_org_id = ? AND provider = ?"
-      ).get(tenant, provider);
+        `SELECT provider, enabled, settings, updated_at FROM bh_integration_settings
+           WHERE tenant_org_id = ? AND provider IN (?, ?)
+           ORDER BY updated_at DESC LIMIT 1`
+      ).get(tenant, rawProvider, normalized);
+      const parsed = row ? safeJsonParse(row.settings, {}) : {};
+      const redactedSettings = {};
+      if (parsed.__encryptedV1 === true && Array.isArray(parsed.keys)) {
+        for (const keyName of parsed.keys) {
+          if (typeof keyName === "string") {
+            redactedSettings[keyName] = "[ENCRYPTED]";
+          }
+        }
+      } else {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (/secret|token|key|password|auth|sid/i.test(k)) {
+            redactedSettings[k] = v ? "[MASKED]" : "";
+          } else {
+            redactedSettings[k] = v;
+          }
+        }
+      }
       res.json({
-        provider,
+        provider: rawProvider,
         nativeFeaturesRemainAvailable: true,
+        credentialsExposed: false,
         configuration: row ? {
           provider: row.provider,
           enabled: Boolean(row.enabled),
-          settings: safeJsonParse(row.settings, {}),
+          settings: redactedSettings,
+          keysPresent: getStoredProviderKeys(tenant, normalized),
           updated_at: row.updated_at
         } : null
       });
@@ -5026,19 +7861,39 @@ function createBusinessHubRouter(db2, options) {
   );
   router.put(
     "/integrations/:provider",
-    asyncHandler((req, res) => {
+    asyncHandler(async (req, res) => {
       const tenant = options.getTenantOrgId(req);
-      const provider = cleanText(req.params.provider, 40);
-      const allowed = ["ghl", "stripe", "twilio", "resend"];
-      if (!allowed.includes(provider)) {
+      const rawProvider = cleanText(req.params.provider, 40).toLowerCase();
+      if (!SUPPORTED_CONNECTION_PROVIDERS.has(rawProvider)) {
         res.status(400).json({ error: "UNSUPPORTED_PROVIDER" });
         return;
       }
+      const provider = normalizeProviderKey(rawProvider);
       const id = newUuid();
       const ts = nowIso();
       const bhOrgId = ownOrgId(tenant, req.body?.organization_id);
       const enabled = req.body?.enabled ? 1 : 0;
-      const settingsJson = JSON.stringify(req.body?.settings ?? {});
+      const incoming = req.body?.settings;
+      if (enabled && incoming && typeof incoming === "object" && !Array.isArray(incoming)) {
+        const stringValues = {};
+        for (const [k, v] of Object.entries(incoming)) {
+          if (typeof v === "string" && v.trim() && v !== "[ENCRYPTED]" && v !== "[MASKED]") {
+            stringValues[k] = v.trim();
+          }
+        }
+        if (Object.keys(stringValues).length > 0 && options.encryptionKey) {
+          await buildTenantConfigStore(tenant, bhOrgId).save(provider, stringValues);
+          res.json({
+            provider: rawProvider,
+            enabled: true,
+            updated_at: ts,
+            encryptedAtRest: true,
+            nativeFeaturesRemainAvailable: true
+          });
+          return;
+        }
+      }
+      const settingsJson = JSON.stringify(incoming ?? {});
       db2.prepare(
         `INSERT INTO bh_integration_settings
          (id, tenant_org_id, organization_id, provider, enabled, settings, updated_at)
@@ -5047,7 +7902,7 @@ function createBusinessHubRouter(db2, options) {
          DO UPDATE SET enabled = excluded.enabled, settings = excluded.settings, updated_at = excluded.updated_at`
       ).run(id, tenant, bhOrgId, provider, enabled, settingsJson, ts);
       res.json({
-        provider,
+        provider: rawProvider,
         enabled: Boolean(enabled),
         updated_at: ts,
         nativeFeaturesRemainAvailable: true
@@ -6681,7 +9536,7 @@ function createProviderReadinessRouter(options) {
 }
 
 // server/telephony.ts
-import crypto4 from "node:crypto";
+import crypto5 from "node:crypto";
 function escapeTwimlXml(value) {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
 }
@@ -6698,7 +9553,7 @@ function computeTwilioSignature(authToken, fullUrl, params) {
     const val = params[key];
     data += key + (val === void 0 || val === null ? "" : String(val));
   }
-  return crypto4.createHmac("sha1", authToken).update(data, "utf8").digest("base64");
+  return crypto5.createHmac("sha1", authToken).update(data, "utf8").digest("base64");
 }
 function verifyTwilioRequestSignature(params) {
   const sig = (params.signatureHeader || "").trim();
@@ -6708,7 +9563,7 @@ function verifyTwilioRequestSignature(params) {
   for (const url of params.candidateUrls) {
     const expected = computeTwilioSignature(token, url, params.bodyParams);
     const expBuf = Buffer.from(expected, "utf8");
-    if (sigBuf.length === expBuf.length && crypto4.timingSafeEqual(sigBuf, expBuf)) {
+    if (sigBuf.length === expBuf.length && crypto5.timingSafeEqual(sigBuf, expBuf)) {
       return true;
     }
   }
@@ -7927,6 +10782,37 @@ CREATE TABLE IF NOT EXISTS ghl_checklist_state (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (organization_id, item_key)
 );
+CREATE TABLE IF NOT EXISTS ghl_local_calendars (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  slot_duration INTEGER NOT NULL DEFAULT 30,
+  description TEXT NOT NULL DEFAULT '',
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ghl_local_pages (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  page_type TEXT NOT NULL DEFAULT 'funnel',
+  status TEXT NOT NULL DEFAULT 'draft',
+  headline TEXT NOT NULL DEFAULT '',
+  subheadline TEXT NOT NULL DEFAULT '',
+  cta_label TEXT NOT NULL DEFAULT 'Request Assessment',
+  cta_url TEXT NOT NULL DEFAULT '#lead-form',
+  primary_color TEXT NOT NULL DEFAULT '#00B8D4',
+  accent_color TEXT NOT NULL DEFAULT '#0F172A',
+  capture_leads INTEGER NOT NULL DEFAULT 1,
+  custom_html TEXT NOT NULL DEFAULT '',
+  sections_json TEXT NOT NULL DEFAULT '[]',
+  visits INTEGER NOT NULL DEFAULT 0,
+  submissions INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(organization_id, slug)
+);
 CREATE TABLE IF NOT EXISTS business_engagements (
   id TEXT PRIMARY KEY,
   organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -8174,9 +11060,57 @@ var invoiceCols = db.prepare("PRAGMA table_info(business_invoices)").all();
 if (!invoiceCols.some((c) => c.name === "metadata_json")) {
   db.exec("ALTER TABLE business_invoices ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'");
 }
+var PLATFORM_ADMIN_EMAILS = new Set(
+  [
+    "damoneward38@gmail.com",
+    ...(process.env.ARTEX_ADMIN_EMAILS || "").split(",")
+  ].map((e) => e.trim().toLowerCase()).filter(Boolean)
+);
+function isPlatformAdminEmail(email) {
+  if (!email) return false;
+  return PLATFORM_ADMIN_EMAILS.has(email.trim().toLowerCase());
+}
+var ensuredAdminOrgs = /* @__PURE__ */ new Set();
+function ensurePlatformAdminAccess(user) {
+  if (!isPlatformAdminEmail(user.email)) return;
+  if (user.role !== "owner") {
+    db.prepare("UPDATE users SET role = 'owner' WHERE id = ?").run(user.id);
+    user.role = "owner";
+  }
+  if (ensuredAdminOrgs.has(user.organization_id)) return;
+  const ts = now();
+  const orgRow = db.prepare("SELECT plan FROM organizations WHERE id = ?").get(user.organization_id);
+  const grantTx = db.transaction(() => {
+    if (!orgRow || orgRow.plan === "free") {
+      db.prepare("UPDATE organizations SET plan = 'core-enterprise' WHERE id = ?").run(
+        user.organization_id
+      );
+    }
+    const upsertEnt = db.prepare(
+      `INSERT INTO organization_entitlements (id, organization_id, item_type, item_id, invoice_id, amount, status, granted_at)
+       VALUES (?, ?, ?, ?, 'platform_admin_grant', 0, 'active', ?)
+       ON CONFLICT(organization_id, item_type, item_id)
+       DO UPDATE SET status = 'active'`
+    );
+    upsertEnt.run(uid(), user.organization_id, "plan", "core-enterprise", ts);
+    upsertEnt.run(uid(), user.organization_id, "bundle", "enterprise", ts);
+    upsertEnt.run(uid(), user.organization_id, "addon", "sla-dedicated", ts);
+    for (const feat of STANDALONE_FEATURE_SKUS) {
+      upsertEnt.run(uid(), user.organization_id, "feature", feat.id, ts);
+    }
+  });
+  grantTx();
+  ensuredAdminOrgs.add(user.organization_id);
+}
+function orgHasPlatformAdmin(org) {
+  const rows = db.prepare("SELECT email FROM users WHERE organization_id = ?").all(org);
+  return rows.some((r) => isPlatformAdminEmail(r.email));
+}
 function resolveOrgEntitlements(org) {
   const orgRow = db.prepare("SELECT plan FROM organizations WHERE id = ?").get(org);
-  const plan = orgRow?.plan || "free";
+  const isPlatformAdmin = orgHasPlatformAdmin(org);
+  const rawPlan = orgRow?.plan || "free";
+  const plan = isPlatformAdmin && rawPlan === "free" ? "core-enterprise" : rawPlan;
   const entRows = db.prepare(
     "SELECT id, item_type, item_id, invoice_id, amount, granted_at FROM organization_entitlements WHERE organization_id = ? AND status = 'active' ORDER BY granted_at DESC"
   ).all(org);
@@ -8189,6 +11123,9 @@ function resolveOrgEntitlements(org) {
     grantedAt: r.granted_at
   }));
   const unlocked = computeUnlockedState(plan, activeEntitlements);
+  const effectiveFeatures = isPlatformAdmin ? STANDALONE_FEATURE_SKUS.map((f) => f.id) : unlocked.unlockedFeatures;
+  const effectivePlugins = isPlatformAdmin ? [...PLUGIN_IDS] : unlocked.unlockedPlugins;
+  const effectiveBundles = isPlatformAdmin ? ["starter", "growth", "enterprise"] : unlocked.unlockedBundles;
   const invStats = db.prepare(
     "SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total FROM business_invoices WHERE organization_id = ? AND status = 'paid'"
   ).get(org);
@@ -8207,13 +11144,14 @@ function resolveOrgEntitlements(org) {
   }
   return {
     plan,
-    isPaid: unlocked.isPaid,
-    unlockedFeatures: unlocked.unlockedFeatures,
-    unlockedPlugins: unlocked.unlockedPlugins,
-    unlockedBundles: unlocked.unlockedBundles,
-    unlockedPluginCount: unlocked.unlockedPlugins.length,
+    isPaid: isPlatformAdmin || unlocked.isPaid,
+    ...isPlatformAdmin ? { isPlatformAdmin: true } : {},
+    unlockedFeatures: effectiveFeatures,
+    unlockedPlugins: effectivePlugins,
+    unlockedBundles: [...effectiveBundles],
+    unlockedPluginCount: effectivePlugins.length,
     totalPluginCount: PLUGIN_IDS.length,
-    activePlanPriceLabel: getPlanDisplayPrice(plan, unlocked.unlockedBundles),
+    activePlanPriceLabel: isPlatformAdmin ? "Admin \xB7 Full Access" : getPlanDisplayPrice(plan, unlocked.unlockedBundles),
     paidInvoicesCount: Number(invStats?.cnt || 0) + bhPaidCount,
     paidRevenueTotal: Number((Number(invStats?.total || 0) + bhPaidTotal).toFixed(2)),
     activeEntitlements
@@ -8248,6 +11186,10 @@ function fulfillCheckoutItems(org, userId, invoiceId, lines) {
 }
 function requireFeatureEntitlement(feature) {
   return (req, res, next) => {
+    if (isPlatformAdminEmail(req.user?.email)) {
+      next();
+      return;
+    }
     const org = orgId(req);
     const summary = resolveOrgEntitlements(org);
     if (summary.unlockedFeatures.includes(feature)) {
@@ -8276,7 +11218,7 @@ function getOrCreateServerSecret(keyName, byteLength = 32) {
   if (existing?.value && /^[0-9a-f]{64}$/i.test(existing.value.trim())) {
     return existing.value.trim();
   }
-  const generated = crypto5.randomBytes(byteLength).toString("hex");
+  const generated = crypto6.randomBytes(byteLength).toString("hex");
   db.prepare(
     `INSERT INTO system_settings (key, value, updated_at)
      VALUES (?, ?, ?)
@@ -8292,8 +11234,14 @@ var vaultEncryptionKey = (() => {
   return getOrCreateServerSecret("bh_vault_key", 32);
 })();
 var now = () => (/* @__PURE__ */ new Date()).toISOString();
-var uid = () => crypto5.randomUUID();
-var sha2562 = (value) => crypto5.createHash("sha256").update(value).digest("hex");
+var uid = () => crypto6.randomUUID();
+var sha2562 = (value) => crypto6.createHash("sha256").update(value).digest("hex");
+for (const adminEmail of PLATFORM_ADMIN_EMAILS) {
+  const existingAdmins = db.prepare("SELECT id, organization_id, email, role FROM users WHERE LOWER(email) = ?").all(adminEmail);
+  for (const adminUser of existingAdmins) {
+    ensurePlatformAdminAccess(adminUser);
+  }
+}
 var audit = (org, user, action, details = {}) => {
   db.prepare("INSERT INTO audit_events VALUES (?, ?, ?, ?, ?, ?)").run(
     uid(),
@@ -8306,7 +11254,14 @@ var audit = (org, user, action, details = {}) => {
 };
 var app = express4();
 app.set("trust proxy", 1);
-app.use(helmet({ contentSecurityPolicy: false, frameguard: false }));
+app.use(
+  helmet({
+    contentSecurityPolicy: false,
+    frameguard: false,
+    crossOriginOpenerPolicy: false,
+    crossOriginResourcePolicy: false
+  })
+);
 var allowedOrigins = new Set(
   [
     "http://localhost:3000",
@@ -8528,7 +11483,7 @@ function setSessionCookieHeader(req, res, rawToken, maxAgeMs) {
   res.setHeader("Set-Cookie", parts.join("; "));
 }
 function issuePersistentSession(req, res, userId, organizationId) {
-  const rawSession = crypto5.randomBytes(32).toString("hex");
+  const rawSession = crypto6.randomBytes(32).toString("hex");
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
   db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(now());
   db.prepare(
@@ -8579,6 +11534,7 @@ var auth = (req, res, next) => {
            LIMIT 1`
       ).get(keyRow.organization_id);
       if (orgServiceUser) {
+        ensurePlatformAdminAccess(orgServiceUser);
         req.user = orgServiceUser;
         next();
         return;
@@ -8592,6 +11548,7 @@ var auth = (req, res, next) => {
       const claims = jwt.verify(bearer, jwtSecret);
       const user = db.prepare("SELECT id, organization_id, email, role FROM users WHERE id = ?").get(claims.sub);
       if (user) {
+        ensurePlatformAdminAccess(user);
         req.user = user;
         next();
         return;
@@ -8610,6 +11567,7 @@ var auth = (req, res, next) => {
       }
       const user = db.prepare("SELECT id, organization_id, email, role FROM users WHERE id = ?").get(sessionRow.user_id);
       if (user) {
+        ensurePlatformAdminAccess(user);
         req.user = user;
         next();
         return;
@@ -8631,8 +11589,8 @@ function isConfiguredSecret(val) {
 }
 function encryptBridgeSecret(plainToken) {
   const key = Buffer.from(vaultEncryptionKey, "hex");
-  const iv = crypto5.randomBytes(12);
-  const cipher = crypto5.createCipheriv("aes-256-gcm", key, iv);
+  const iv = crypto6.randomBytes(12);
+  const cipher = crypto6.createCipheriv("aes-256-gcm", key, iv);
   const encrypted = Buffer.concat([cipher.update(plainToken, "utf8"), cipher.final()]);
   return { encrypted, iv, tag: cipher.getAuthTag() };
 }
@@ -8640,7 +11598,7 @@ function decryptBridgeSecret(row) {
   if (!row?.encrypted_token || !row?.encryption_iv || !row?.encryption_tag) return "";
   try {
     const key = Buffer.from(vaultEncryptionKey, "hex");
-    const decipher = crypto5.createDecipheriv("aes-256-gcm", key, Buffer.from(row.encryption_iv));
+    const decipher = crypto6.createDecipheriv("aes-256-gcm", key, Buffer.from(row.encryption_iv));
     decipher.setAuthTag(Buffer.from(row.encryption_tag));
     return Buffer.concat([decipher.update(Buffer.from(row.encrypted_token)), decipher.final()]).toString("utf8");
   } catch {
@@ -8828,8 +11786,29 @@ function isTransientUpstreamError(err) {
   if (err?.name === "TimeoutError" || err?.name === "AbortError") {
     return true;
   }
-  return /high demand|temporarily unavailable|try again later|ECONNRESET|ETIMEDOUT|fetch failed|overloaded|timed out|aborted/i.test(
+  return /high demand|temporarily unavailable|try again later|ECONNRESET|ETIMEDOUT|fetch failed|overloaded|timed out|aborted|empty response|EMPTY_GEMINI_RESPONSE/i.test(
     cleanMessage
+  );
+}
+function extractGeminiResponseText(result) {
+  const direct = (result.text || "").trim();
+  if (direct) return direct;
+  const parts = result.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return "";
+  return parts.filter((p) => p.thought !== true && typeof p.text === "string").map((p) => String(p.text)).join("").trim();
+}
+function buildGeminiCandidateModels(model) {
+  const resolvedModel = model?.trim() || "gemini-4-hydrogen";
+  return Array.from(
+    /* @__PURE__ */ new Set([
+      resolvedModel,
+      "gemini-4-hydrogen",
+      "gemini-3.5-flash-lite",
+      "gemini-3.1-flash-lite-preview",
+      "gemini-flash-lite-latest",
+      "gemini-3.1-flash-lite",
+      "gemini-3-flash-preview"
+    ])
   );
 }
 function sleepMs(ms) {
@@ -8899,38 +11878,38 @@ async function generate({
   organizationId
 }) {
   if (!providerReady(provider, organizationId)) {
-    throw new Error(`Provider ${provider} is not configured on the server`);
+    const err = new Error(`Provider ${provider} is not configured on the server`);
+    err.statusCode = 400;
+    throw err;
   }
   let output = "";
+  const cleanHistory = history.filter((m) => typeof m.content === "string" && m.content.trim().length > 0);
   if (provider === "gemini") {
     const ai = getGeminiClient();
     const contents = [
-      ...history.map((m) => ({
+      ...cleanHistory.map((m) => ({
         role: m.role === "assistant" ? "model" : "user",
-        parts: [{ text: m.content }]
+        parts: [{ text: m.content.trim() }]
       })),
       { role: "user", parts: [{ text: prompt }] }
     ];
-    const resolvedModel = model?.trim() || "gemini-4-hydrogen";
-    const candidates = resolvedModel === "gemini-4-hydrogen" ? [
-      "gemini-4-hydrogen",
-      "gemini-3.1-flash-lite-preview",
-      "gemini-flash-lite-latest",
-      "gemini-3.1-flash-lite",
-      "gemini-3-flash-preview"
-    ] : [resolvedModel];
-    const result = await withGeminiRetry(
-      candidates,
-      (candidateModel, abortSignal) => ai.models.generateContent({
+    const candidates = buildGeminiCandidateModels(model);
+    output = await withGeminiRetry(candidates, async (candidateModel, abortSignal) => {
+      const result = await ai.models.generateContent({
         model: candidateModel,
         contents,
         config: {
           abortSignal,
           ...systemInstruction ? { systemInstruction } : {}
         }
-      })
-    );
-    output = result.text || "";
+      });
+      const text = extractGeminiResponseText(result);
+      if (!text) {
+        const finishReason = result.candidates?.[0]?.finishReason || "EMPTY";
+        throw new Error(`EMPTY_GEMINI_RESPONSE (${finishReason})`);
+      }
+      return text;
+    });
   } else if (provider === "openai") {
     const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
     const messages = [
@@ -8998,48 +11977,70 @@ async function generateStream({
   onChunk
 }) {
   if (!providerReady(provider, organizationId)) {
-    throw new Error(`Provider ${provider} is not configured on the server`);
+    const err = new Error(`Provider ${provider} is not configured on the server`);
+    err.statusCode = 400;
+    throw err;
   }
   let output = "";
+  const cleanHistory = history.filter((m) => typeof m.content === "string" && m.content.trim().length > 0);
   if (provider === "gemini") {
     const ai = getGeminiClient();
     const userParts = [{ text: prompt }, ...inlineParts];
     const contents = [
-      ...history.map((m) => ({
+      ...cleanHistory.map((m) => ({
         role: m.role === "assistant" ? "model" : "user",
-        parts: [{ text: m.content }]
+        parts: [{ text: m.content.trim() }]
       })),
       { role: "user", parts: userParts }
     ];
-    const resolvedModel = model?.trim() || "gemini-4-hydrogen";
-    const candidates = resolvedModel === "gemini-4-hydrogen" ? [
-      "gemini-4-hydrogen",
-      "gemini-3.1-flash-lite-preview",
-      "gemini-flash-lite-latest",
-      "gemini-3.1-flash-lite",
-      "gemini-3-flash-preview"
-    ] : [resolvedModel];
-    await withGeminiRetry(
-      candidates,
-      async (candidateModel, abortSignal) => {
-        const stream = await ai.models.generateContentStream({
-          model: candidateModel,
-          contents,
-          config: {
-            abortSignal,
-            ...systemInstruction ? { systemInstruction } : {}
+    const candidates = buildGeminiCandidateModels(model);
+    try {
+      await withGeminiRetry(
+        candidates,
+        async (candidateModel, abortSignal) => {
+          let attemptText = "";
+          const stream = await ai.models.generateContentStream({
+            model: candidateModel,
+            contents,
+            config: {
+              abortSignal,
+              ...systemInstruction ? { systemInstruction } : {}
+            }
+          });
+          for await (const chunk of stream) {
+            const piece = extractGeminiResponseText(chunk);
+            if (piece) {
+              attemptText += piece;
+              output += piece;
+              onChunk(piece);
+            }
           }
+          if (!attemptText.trim()) {
+            throw new Error("EMPTY_GEMINI_RESPONSE");
+          }
+        },
+        () => output.length === 0
+      );
+    } catch (streamErr) {
+      if (output.trim()) {
+        return output;
+      }
+      if (inlineParts.length === 0) {
+        output = await generate({
+          provider: "gemini",
+          model,
+          prompt,
+          history: cleanHistory,
+          systemInstruction,
+          organizationId
         });
-        for await (const chunk of stream) {
-          const piece = chunk.text || "";
-          if (piece) {
-            output += piece;
-            onChunk(piece);
-          }
+        if (output.trim()) {
+          onChunk(output);
+          return output;
         }
-      },
-      () => output.length === 0
-    );
+      }
+      throw streamErr;
+    }
   } else if (provider === "openai") {
     const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
     const messages = [
@@ -9100,6 +12101,7 @@ var chatSchema = z.object({
   provider: z.enum(["gemini", "openai", "anthropic", "ollama"]).default("gemini"),
   model: z.string().max(120).optional(),
   conversationId: z.string().uuid().optional(),
+  documentIds: z.array(z.string().uuid()).max(6).optional().default([]),
   voiceMode: z.boolean().optional(),
   workspaceContext: workspaceContextSchema
 });
@@ -9146,12 +12148,13 @@ app.post(
     const userId = uid();
     const organizationId = uid();
     const normalizedEmail = data.email.trim().toLowerCase();
+    const initialPlan = isPlatformAdminEmail(normalizedEmail) ? "core-enterprise" : data.plan;
     const passwordHash = await bcrypt.hash(data.password, 12);
     const create = db.transaction(() => {
       db.prepare("INSERT INTO organizations (id, name, plan, created_at) VALUES (?, ?, ?, ?)").run(
         organizationId,
         data.organization.trim(),
-        data.plan,
+        initialPlan,
         now()
       );
       db.prepare("INSERT INTO users VALUES (?, ?, ?, ?, 'owner', ?)").run(
@@ -9171,6 +12174,13 @@ app.post(
       }
       throw e;
     }
+    const registeredUser = {
+      id: userId,
+      organization_id: organizationId,
+      email: normalizedEmail,
+      role: "owner"
+    };
+    ensurePlatformAdminAccess(registeredUser);
     audit(organizationId, userId, "account.registered");
     issuePersistentSession(req, res, userId, organizationId);
     const token = jwt.sign({ sub: userId }, jwtSecret, {
@@ -9179,8 +12189,8 @@ app.post(
     });
     res.status(201).json({
       token,
-      user: { id: userId, email: normalizedEmail, role: "owner" },
-      organization: { id: organizationId, name: data.organization.trim(), plan: data.plan }
+      user: { id: userId, email: normalizedEmail, role: registeredUser.role },
+      organization: { id: organizationId, name: data.organization.trim(), plan: initialPlan }
     });
   })
 );
@@ -9196,6 +12206,7 @@ app.post(
       res.status(401).json({ error: "Invalid email or password" });
       return;
     }
+    ensurePlatformAdminAccess(user);
     const org = db.prepare("SELECT id, name, plan FROM organizations WHERE id = ?").get(user.organization_id);
     issuePersistentSession(req, res, user.id, user.organization_id);
     const token = jwt.sign({ sub: user.id }, jwtSecret, {
@@ -9275,13 +12286,13 @@ app.post(
       res.status(403).json({ error: "A verified Google email address is required" });
       return;
     }
-    let user = db.prepare("SELECT id, organization_id, email, role FROM users WHERE email = ?").get(normalizedEmail);
+    let user = db.prepare("SELECT id, organization_id, email, role FROM users WHERE LOWER(email) = ?").get(normalizedEmail);
     if (!user) {
       const userId = uid();
       const organizationId = uid();
       const orgName = data.organization?.trim() || typeof decoded.name === "string" && decoded.name.trim() || normalizedEmail.split("@")[0] || "ARTEX Workspace";
-      const chosenPlan = data.plan || "free";
-      const randomPasswordHash = await bcrypt.hash(crypto5.randomBytes(32).toString("hex"), 10);
+      const chosenPlan = isPlatformAdminEmail(normalizedEmail) ? "core-enterprise" : data.plan || "free";
+      const randomPasswordHash = await bcrypt.hash(crypto6.randomBytes(32).toString("hex"), 10);
       const createTx = db.transaction(() => {
         db.prepare("INSERT INTO organizations (id, name, plan, created_at) VALUES (?, ?, ?, ?)").run(
           organizationId,
@@ -9321,6 +12332,7 @@ app.post(
         firebaseUid: decoded.uid
       });
     }
+    ensurePlatformAdminAccess(user);
     const org = db.prepare("SELECT id, name, plan FROM organizations WHERE id = ?").get(user.organization_id);
     issuePersistentSession(req, res, user.id, user.organization_id);
     const token = jwt.sign({ sub: user.id }, jwtSecret, {
@@ -9410,6 +12422,27 @@ app.post(
       );
       conversation = { id: conversationId };
     }
+    const attachedDocs = [];
+    for (const docId of data.documentIds) {
+      const docRow = db.prepare(
+        "SELECT id, filename, mime_type, size_bytes, text_content, base64_data, created_at FROM documents WHERE id = ? AND organization_id = ? AND user_id = ?"
+      ).get(docId, orgId(req), req.user.id);
+      if (docRow) {
+        attachedDocs.push(docRow);
+        db.prepare(
+          "UPDATE documents SET conversation_id = COALESCE(conversation_id, ?) WHERE id = ?"
+        ).run(conversation.id, docRow.id);
+      }
+    }
+    const docContextText = attachedDocs.length > 0 ? `
+
+[Attached Workspace Documents]
+${attachedDocs.map((d) => {
+      const snippet = d.text_content ? d.text_content.slice(0, 12e3) : `(binary attachment: ${d.mime_type}, ${d.size_bytes} bytes)`;
+      return `--- ${d.filename} ---
+${snippet}`;
+    }).join("\n\n")}` : "";
+    const effectivePrompt = docContextText ? `${data.prompt}${docContextText}` : data.prompt;
     const history = db.prepare(
       "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 30"
     ).all(conversation.id).reverse();
@@ -9418,6 +12451,8 @@ app.post(
     let answer = "";
     let actions = [];
     if (provider === "gemini") {
+      const currentOrgId = orgId(req);
+      const hasBusinessHubAccess = isPlatformAdminEmail(req.user?.email) || resolveOrgEntitlements(currentOrgId).unlockedFeatures.includes("business-hub");
       const result = await runGeminiWorkspaceAgentTurn({
         ai: getGeminiClient(),
         withGeminiRetry: (candidates, fn) => withGeminiRetry(
@@ -9427,12 +12462,14 @@ app.post(
           data.voiceMode ? 7500 : 15e3
         ),
         db,
-        organizationId: orgId(req),
+        organizationId: currentOrgId,
         userId: req.user.id,
         userRole: req.user.role,
+        hasBusinessHubAccess,
+        resolveGhlTokenFn: resolveActiveGhlToken,
         model,
         voiceMode: data.voiceMode,
-        prompt: data.prompt,
+        prompt: effectivePrompt,
         history,
         clientContext: data.workspaceContext,
         runTaskFn: runTask,
@@ -9454,15 +12491,17 @@ app.post(
       answer = await generate({
         provider,
         model,
-        prompt: data.prompt,
+        prompt: effectivePrompt,
         history,
         systemInstruction: workspaceSnapshot,
         organizationId: orgId(req)
       });
     }
     const insert = db.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const savedPrompt = attachedDocs.length > 0 ? `${data.prompt}
+[Attached: ${attachedDocs.map((d) => d.filename).join(", ")}]` : data.prompt;
     const save = db.transaction(() => {
-      insert.run(uid(), conversation.id, "user", data.prompt, provider, model, now());
+      insert.run(uid(), conversation.id, "user", savedPrompt, provider, model, now());
       insert.run(uid(), conversation.id, "assistant", answer, provider, model, now());
       db.prepare("INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
         uid(),
@@ -9470,7 +12509,7 @@ app.post(
         req.user.id,
         provider,
         model,
-        data.prompt.length,
+        effectivePrompt.length,
         answer.length,
         now()
       );
@@ -9492,7 +12531,8 @@ app.get("/api/v1/conversations", auth, (req, res) => {
               (SELECT substr(content, 1, 120) FROM messages m WHERE m.conversation_id = c.id ORDER BY created_at DESC LIMIT 1) AS last_message_preview
        FROM conversations c
        WHERE c.organization_id = ? AND c.user_id = ?
-       ORDER BY c.created_at DESC LIMIT 100`
+       ORDER BY COALESCE((SELECT MAX(created_at) FROM messages m WHERE m.conversation_id = c.id), c.created_at) DESC
+       LIMIT 200`
   ).all(orgId(req), req.user.id);
   res.json(rows);
 });
@@ -10076,6 +13116,23 @@ app.get("/api/v1/documents", auth, (req, res) => {
     }))
   );
 });
+app.get("/api/v1/documents/:id/download", auth, (req, res) => {
+  const docRow = db.prepare(
+    "SELECT filename, mime_type, text_content, base64_data FROM documents WHERE id = ? AND organization_id = ? AND user_id = ?"
+  ).get(req.params.id, orgId(req), req.user.id);
+  if (!docRow) {
+    res.status(404).json({ error: "Document not found" });
+    return;
+  }
+  const safeName = path2.basename(docRow.filename || "document.txt").replace(/[^\w.\- ()]/g, "_");
+  res.setHeader("Content-Type", docRow.mime_type || "application/octet-stream");
+  res.setHeader("Content-Disposition", `attachment; filename="${safeName}"`);
+  if (docRow.base64_data) {
+    res.send(Buffer.from(docRow.base64_data, "base64"));
+    return;
+  }
+  res.send(Buffer.from(docRow.text_content || "", "utf8"));
+});
 app.delete("/api/v1/documents/:id", auth, (req, res) => {
   const result = db.prepare("DELETE FROM documents WHERE id = ? AND organization_id = ? AND user_id = ?").run(req.params.id, orgId(req), req.user.id);
   if (!result.changes) {
@@ -10162,7 +13219,8 @@ app.post(
     }
     const agentPlugins = selectedAgent ? parsePluginIdsColumn(selectedAgent.plugin_ids) : [];
     const entSummary = resolveOrgEntitlements(org);
-    if (data.pluginIds.length > 0) {
+    const isAdminBypass = isPlatformAdminEmail(req.user?.email);
+    if (!isAdminBypass && data.pluginIds.length > 0) {
       const lockedPlugins = data.pluginIds.filter(
         (pid) => !entSummary.unlockedPlugins.includes(pid)
       );
@@ -10179,7 +13237,7 @@ app.post(
         });
         return;
       }
-    } else if (data.pipelineId !== "auto-adaptive" && !entSummary.unlockedFeatures.includes("live-work-plugins")) {
+    } else if (!isAdminBypass && data.pipelineId !== "auto-adaptive" && !entSummary.unlockedFeatures.includes("live-work-plugins")) {
       res.status(402).json({
         error: "Price Wall: Unlock Live Work Security Pipelines ($49/mo) or a Starter/Essentials plan to run structured pipelines.",
         code: "PAYMENT_REQUIRED",
@@ -10318,6 +13376,7 @@ ${data.prompt}`,
         totalInputChars += stagePrompt.length;
         let stageText = "";
         if (provider === "gemini" && idx === 0) {
+          const hasBusinessHubAccess = isPlatformAdminEmail(req.user?.email) || resolveOrgEntitlements(org).unlockedFeatures.includes("business-hub");
           const toolTurn = await runGeminiWorkspaceAgentTurn({
             ai: getGeminiClient(),
             withGeminiRetry: (candidates, fn) => withGeminiRetry(
@@ -10330,6 +13389,8 @@ ${data.prompt}`,
             organizationId: org,
             userId,
             userRole: req.user.role,
+            hasBusinessHubAccess,
+            resolveGhlTokenFn: resolveActiveGhlToken,
             model,
             voiceMode: data.voiceMode,
             prompt: stagePrompt,
@@ -10497,9 +13558,14 @@ app.post(
       mimeType: z.string().min(3).max(120).default("audio/webm"),
       locale: z.enum(["en", "he"]).default("en")
     }).parse(req.body);
+    const decodedAudioBytes = Buffer.from(data.base64Audio, "base64").byteLength;
+    if (decodedAudioBytes < 900) {
+      res.status(422).json({ error: "No speech detected in audio recording" });
+      return;
+    }
     const mimeType = normalizeAudioMimeType(data.mimeType);
     const ai = getGeminiClient();
-    const promptInstruction = data.locale === "he" ? "Transcribe the spoken audio accurately in its original language (Hebrew or English). Output only the clean spoken transcript with proper punctuation, no commentary." : "Transcribe the spoken audio accurately in its original language (English or Hebrew). Output only the clean spoken transcript with proper punctuation, no commentary.";
+    const promptInstruction = data.locale === "he" ? 'Transcribe ONLY clear human speech in its original language (Hebrew or English). Output strictly [NO_SPEECH] if the audio contains only clicks, pops, taps, breathing, static, room noise, silence, or unintelligible sounds. NEVER guess or output conversational replies like "Understood", "Okay", "Yes", or "Thank you" unless clearly spoken.' : 'Transcribe ONLY clear human speech in its original language (English or Hebrew). Output strictly [NO_SPEECH] if the audio contains only clicks, pops, taps, breathing, static, room noise, silence, or unintelligible sounds. NEVER guess or output conversational replies like "Understood", "Okay", "Yes", or "Thank you" unless clearly spoken.';
     let usedTranscribeModel = "gemini-3.1-flash-lite-preview";
     const response = await withGeminiRetry(
       [
@@ -10525,18 +13591,24 @@ app.post(
             ]
           },
           config: {
-            abortSignal
+            abortSignal,
+            temperature: 0
           }
         });
       },
       () => true,
       12e3
     );
-    const transcript = (response.text || "").trim();
-    if (!transcript) {
+    const rawTranscript = (response.text || "").trim();
+    const cleanedTranscript = rawTranscript.replace(/\[NO_SPEECH\]/gi, " ").replace(/[\[(][^\])]{1,40}[\])]/g, " ").replace(/\*[^*]{1,40}\*/g, " ").replace(/\s+/g, " ").trim();
+    const isClickNoiseWord = /^(click|clicking|tap|tapping|pop|static|silence|inaudible|noise|no[\s_-]*speech|blank[\s_-]*audio)[.!?,;:\s]*$/i.test(
+      cleanedTranscript
+    );
+    if (!cleanedTranscript || !/[\p{L}\p{N}]/u.test(cleanedTranscript) || isClickNoiseWord) {
       res.status(422).json({ error: "No speech detected in audio recording" });
       return;
     }
+    const transcript = cleanedTranscript;
     db.prepare("INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
       uid(),
       orgId(req),
@@ -10674,8 +13746,11 @@ app.post(
       const parsed = parseUpstreamApiError(err);
       const isQuota = parsed.statusCode === 429;
       const retryAfterMs = isQuota ? err?.retryAfterMs || DEFAULT_QUOTA_COOLDOWN_MS : 6e4;
-      if (isQuota || parsed.statusCode >= 500 || parsed.statusCode === 404 || /aborted|timed out/i.test(parsed.cleanMessage)) {
-        ttsQuotaBlockedUntil = Date.now() + Math.min(retryAfterMs, MAX_QUOTA_COOLDOWN_MS);
+      const isTtsPromptRejection = parsed.statusCode === 400 && /only be used for tts|tried to generate text|modality|voice/i.test(parsed.cleanMessage);
+      if (isQuota || isTtsPromptRejection || parsed.statusCode >= 500 || parsed.statusCode === 404 || /aborted|timed out/i.test(parsed.cleanMessage)) {
+        if (!isTtsPromptRejection) {
+          ttsQuotaBlockedUntil = Date.now() + Math.min(retryAfterMs, MAX_QUOTA_COOLDOWN_MS);
+        }
         if (Date.now() - lastTtsQuotaWarnAt > 3e5) {
           lastTtsQuotaWarnAt = Date.now();
           console.warn(
@@ -10695,7 +13770,7 @@ app.post(
           voiceName: data.voiceName,
           fallback: "browser",
           reason: isQuota ? "tts_quota_exhausted" : "tts_unavailable",
-          retryAfterMs
+          retryAfterMs: isTtsPromptRejection ? 5e3 : retryAfterMs
         });
         return;
       }
@@ -10934,7 +14009,7 @@ app.get("/api/v1/api-keys", auth, owner, (req, res) => {
 });
 app.post("/api/v1/api-keys", auth, owner, requireFeatureEntitlement("api-keys-audit"), (req, res) => {
   const name = z.string().min(2).max(80).parse(req.body.name);
-  const secret = `artex_${crypto5.randomBytes(32).toString("hex")}`;
+  const secret = `artex_${crypto6.randomBytes(32).toString("hex")}`;
   const keyId = uid();
   db.prepare("INSERT INTO api_keys VALUES (?, ?, ?, ?, ?, NULL)").run(
     keyId,
@@ -11124,7 +14199,7 @@ app.patch("/api/v1/admin/plan", auth, owner, (req, res) => {
       if (ent.itemId === "enterprise") entitledPlans.add("core-enterprise");
     }
   }
-  if (!entitledPlans.has(data.plan)) {
+  if (!isPlatformAdminEmail(req.user?.email) && !entitledPlans.has(data.plan)) {
     res.status(402).json({
       error: `Price Wall: Complete checkout before activating ${data.plan.toUpperCase()}.`,
       code: "PAYMENT_REQUIRED"
@@ -11171,10 +14246,14 @@ app.get("/api/v1/workspace/backup/export", auth, (req, res) => {
     "SELECT id, agent_id, title, description, status, result, error, created_at, updated_at FROM tasks WHERE organization_id = ? ORDER BY created_at DESC LIMIT 200"
   ).all(org);
   const convRows = db.prepare(
-    "SELECT id, title, created_at FROM conversations WHERE organization_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 100"
+    `SELECT c.id, c.title, c.created_at
+       FROM conversations c
+       WHERE c.organization_id = ? AND c.user_id = ?
+       ORDER BY COALESCE((SELECT MAX(created_at) FROM messages m WHERE m.conversation_id = c.id), c.created_at) DESC
+       LIMIT 200`
   ).all(org, userId);
   const msgStmt = db.prepare(
-    "SELECT id, conversation_id, role, content, provider, model, created_at FROM messages WHERE conversation_id = ? ORDER BY created_at ASC LIMIT 200"
+    "SELECT id, conversation_id, role, content, provider, model, created_at FROM messages WHERE conversation_id = ? ORDER BY created_at ASC LIMIT 500"
   );
   const conversations = convRows.map((c) => {
     const msgs = msgStmt.all(c.id);
@@ -11194,7 +14273,7 @@ app.get("/api/v1/workspace/backup/export", auth, (req, res) => {
     };
   });
   const docRows = db.prepare(
-    "SELECT id, conversation_id, filename, mime_type, size_bytes, COALESCE(text_content, '') AS text_content, created_at FROM documents WHERE organization_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 100"
+    "SELECT id, conversation_id, filename, mime_type, size_bytes, COALESCE(text_content, '') AS text_content, COALESCE(base64_data, '') AS base64_data, created_at FROM documents WHERE organization_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 200"
   ).all(org, userId);
   const engagementRows = db.prepare(
     "SELECT id, client_name, ghl_contact_id, ghl_opportunity_id, scope, contract_value, currency, status, plugin_ids_json, notes, created_at, updated_at FROM business_engagements WHERE organization_id = ? ORDER BY created_at DESC LIMIT 100"
@@ -11285,6 +14364,7 @@ app.get("/api/v1/workspace/backup/export", auth, (req, res) => {
       mimeType: d.mime_type,
       sizeBytes: d.size_bytes,
       textContent: d.text_content,
+      base64Data: d.base64_data && d.base64_data.length <= 45e4 ? d.base64_data : "",
       createdAt: d.created_at
     })),
     engagements: engagementRows.map((e) => ({
@@ -11468,9 +14548,9 @@ app.post("/api/v1/workspace/backup/restore", auth, (req, res) => {
             model: z.string().max(120).default(""),
             createdAt: z.string().max(64).optional()
           })
-        ).max(200).default([])
+        ).max(500).default([])
       })
-    ).max(100).default([]),
+    ).max(200).default([]),
     documents: z.array(
       z.object({
         id: z.string().min(1).max(128),
@@ -11479,9 +14559,10 @@ app.post("/api/v1/workspace/backup/restore", auth, (req, res) => {
         mimeType: z.string().min(1).max(120).default("text/plain"),
         sizeBytes: z.number().int().min(0).max(52428800).default(0),
         textContent: z.string().max(15e5).default(""),
+        base64Data: z.string().max(75e5).optional().default(""),
         createdAt: z.string().max(64).optional()
       })
-    ).max(100).default([]),
+    ).max(200).default([]),
     engagements: z.array(
       z.object({
         id: z.string().min(1).max(128),
@@ -11780,7 +14861,7 @@ app.post("/api/v1/workspace/backup/restore", auth, (req, res) => {
       if (existingDoc) continue;
       const resolvedConvId = d.conversationId && validConvIds.has(d.conversationId) ? d.conversationId : null;
       db.prepare(
-        "INSERT INTO documents (id, organization_id, user_id, conversation_id, filename, mime_type, size_bytes, text_content, base64_data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)"
+        "INSERT INTO documents (id, organization_id, user_id, conversation_id, filename, mime_type, size_bytes, text_content, base64_data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
       ).run(
         d.id,
         org,
@@ -11790,6 +14871,7 @@ app.post("/api/v1/workspace/backup/restore", auth, (req, res) => {
         d.mimeType,
         d.sizeBytes,
         d.textContent || null,
+        d.base64Data || null,
         d.createdAt || fallbackNow
       );
       restored.documents++;
@@ -12009,7 +15091,7 @@ app.post("/api/v1/workspace/backup/restore", auth, (req, res) => {
   audit(org, userId, "workspace.restored", restored);
   res.json({ restored });
 });
-var VALID_CHECKLIST_KEYS = new Set(GHL_CORE_CHECKLIST.map((item) => item.key));
+var VALID_CHECKLIST_KEYS2 = new Set(GHL_CORE_CHECKLIST.map((item) => item.key));
 function resolveBaseAppUrl(req) {
   const envUrl = (process.env.APP_URL || "").trim().replace(/\/+$/, "");
   if (envUrl && envUrl !== "MY_APP_URL" && /^https?:\/\//i.test(envUrl)) {
@@ -12074,6 +15156,14 @@ async function resolveActiveGhlToken(org) {
   err.statusCode = 400;
   throw err;
 }
+async function tryResolveExternalGhlToken(org) {
+  const row = getGhlIntegrationRow(org);
+  const locationId = (row?.location_id || "").trim();
+  if (!row || !locationId || !row.pit_token && !row.oauth_access_token) {
+    return null;
+  }
+  return resolveActiveGhlToken(org);
+}
 function buildMaskedGhlConfigPayload(req, org) {
   const row = getGhlIntegrationRow(org);
   const baseUrl = resolveBaseAppUrl(req);
@@ -12092,12 +15182,16 @@ function buildMaskedGhlConfigPayload(req, org) {
     "SELECT id, event_type, contact_id, location_id, payload_json, received_at FROM ghl_webhook_events WHERE organization_id = ? ORDER BY received_at DESC LIMIT 25"
   ).all(org);
   const hasToken = Boolean(row?.pit_token || row?.oauth_access_token);
+  const externalConfigured = Boolean(hasToken && row?.location_id);
   const effectiveAuthMode = row?.auth_mode === "oauth" ? "oauth" : "pit";
   return {
-    configured: Boolean(hasToken && row?.location_id),
+    configured: true,
+    externalConfigured,
+    mode: externalConfigured ? "external" : "local",
+    localPrototypeActive: true,
     authMode: effectiveAuthMode,
-    locationId: row?.location_id || "",
-    locationName: row?.location_name || "",
+    locationId: row?.location_id || "local-ghl-prototype",
+    locationName: row?.location_name || (externalConfigured ? row?.location_id || "External GHL Location" : "Local GoHighLevel Prototype"),
     hasPitToken: Boolean(row?.pit_token),
     pitTokenPreview: maskSecret(row?.pit_token),
     hasOAuthToken: Boolean(row?.oauth_access_token),
@@ -12109,8 +15203,8 @@ function buildMaskedGhlConfigPayload(req, org) {
     webhookUrl: `${baseUrl}/api/v1/ghl/webhook/${encodeURIComponent(org)}`,
     oauthCallbackUrl: `${baseUrl}/api/v1/ghl/oauth/callback`,
     lastTestedAt: row?.last_tested_at || null,
-    lastTestStatus: row?.last_test_status || "unconfigured",
-    lastTestMessage: row?.last_test_message || "",
+    lastTestStatus: externalConfigured ? row?.last_test_status || "unconfigured" : row?.last_test_status && row.last_test_status !== "unconfigured" ? row.last_test_status : "local_active",
+    lastTestMessage: row?.last_test_message || (externalConfigured ? "" : "Open-source local GoHighLevel prototype engine active in SQLite (zero API keys required)."),
     checklist: checklistMap,
     recentWebhooks: webhooks.map((w) => ({
       id: w.id,
@@ -12148,7 +15242,7 @@ app.put("/api/v1/ghl/config", auth, owner, (req, res) => {
   let generatedWebhookSecret;
   let nextWebhookSecret = existing?.webhook_secret || "";
   if (data.generateWebhookSecret) {
-    generatedWebhookSecret = `ghl_wh_${crypto5.randomBytes(24).toString("hex")}`;
+    generatedWebhookSecret = `ghl_wh_${crypto6.randomBytes(24).toString("hex")}`;
     nextWebhookSecret = generatedWebhookSecret;
   } else if (data.webhookSecret !== void 0 && data.webhookSecret.trim() !== "") {
     nextWebhookSecret = data.webhookSecret.trim();
@@ -12205,7 +15299,36 @@ app.post(
   owner,
   asyncRoute(async (req, res) => {
     const org = orgId(req);
-    const { token, locationId } = await resolveActiveGhlToken(org);
+    const external = await tryResolveExternalGhlToken(org);
+    if (!external) {
+      const pipelines = ensureDefaultLocalGhlPipeline(db, org, uid, now);
+      const calendars = ensureDefaultLocalCalendars(db, org, uid, now);
+      const ts = now();
+      db.prepare(
+        `INSERT INTO ghl_integrations (
+           organization_id, auth_mode, location_id, location_name,
+           last_tested_at, last_test_status, last_test_message, updated_at
+         ) VALUES (?, 'pit', 'local-ghl-prototype', 'Local GoHighLevel Prototype', ?, 'local_active', ?, ?)
+         ON CONFLICT(organization_id) DO UPDATE SET
+           last_tested_at = excluded.last_tested_at,
+           last_test_status = 'local_active',
+           last_test_message = excluded.last_test_message,
+           updated_at = excluded.updated_at`
+      ).run(
+        org,
+        ts,
+        `Local GoHighLevel prototype engine verified (${pipelines.length} pipeline(s), ${calendars.length} calendar(s), zero API keys required).`,
+        ts
+      );
+      res.json({
+        ok: true,
+        mode: "local",
+        locationName: "Local GoHighLevel Prototype",
+        config: buildMaskedGhlConfigPayload(req, org)
+      });
+      return;
+    }
+    const { token, locationId } = external;
     try {
       const result = await fetchGhlLocation(token, locationId);
       const locObj = result.location || result;
@@ -12216,6 +15339,7 @@ app.post(
       audit(org, req.user.id, "ghl.connection_tested", { status: "connected", locationId });
       res.json({
         ok: true,
+        mode: "external",
         locationName: locName,
         config: buildMaskedGhlConfigPayload(req, org)
       });
@@ -12361,15 +15485,21 @@ app.get(
   auth,
   asyncRoute(async (req, res) => {
     const org = orgId(req);
-    const { token, locationId } = await resolveActiveGhlToken(org);
     const q = typeof req.query.q === "string" ? req.query.q : void 0;
-    const data = await listGhlContacts(token, locationId, q, 25);
-    res.json({ contacts: data.contacts || [], meta: data.meta || {} });
+    const external = await tryResolveExternalGhlToken(org);
+    if (external) {
+      const data = await listGhlContacts(external.token, external.locationId, q, 25);
+      res.json({ contacts: data.contacts || [], meta: data.meta || {}, mode: "external" });
+      return;
+    }
+    const contacts = listLocalGhlContacts(db, org, q, 50);
+    res.json({ contacts, meta: { total: contacts.length }, mode: "local" });
   })
 );
 app.post(
   "/api/v1/ghl/contacts",
   auth,
+  requireFeatureEntitlement("business-hub"),
   asyncRoute(async (req, res) => {
     const payload = z.object({
       firstName: z.string().max(100).optional(),
@@ -12378,14 +15508,20 @@ app.post(
       phone: z.string().max(40).optional(),
       companyName: z.string().max(160).optional(),
       tags: z.array(z.string().max(60)).max(10).optional()
-    }).refine((v) => Boolean(v.firstName || v.email || v.phone), {
+    }).refine((v) => Boolean(v.firstName || v.lastName || v.email || v.phone), {
       message: "Provide at least a name, email, or phone number"
     }).parse(req.body);
     const org = orgId(req);
-    const { token, locationId } = await resolveActiveGhlToken(org);
-    const created = await createGhlContact(token, locationId, payload);
-    audit(org, req.user.id, "ghl.contact_created", { email: payload.email || "" });
-    res.status(201).json(created);
+    const external = await tryResolveExternalGhlToken(org);
+    if (external) {
+      const created = await createGhlContact(external.token, external.locationId, payload);
+      audit(org, req.user.id, "ghl.contact_created", { email: payload.email || "", mode: "external" });
+      res.status(201).json({ ...created, mode: "external" });
+      return;
+    }
+    const localContact = createLocalGhlContact(db, org, req.user.id, payload, uid, now);
+    audit(org, req.user.id, "ghl.contact_created", { email: payload.email || "", mode: "local" });
+    res.status(201).json({ contact: localContact, mode: "local" });
   })
 );
 app.get(
@@ -12393,9 +15529,14 @@ app.get(
   auth,
   asyncRoute(async (req, res) => {
     const org = orgId(req);
-    const { token, locationId } = await resolveActiveGhlToken(org);
-    const data = await listGhlPipelines(token, locationId);
-    res.json({ pipelines: data.pipelines || [] });
+    const external = await tryResolveExternalGhlToken(org);
+    if (external) {
+      const data = await listGhlPipelines(external.token, external.locationId);
+      res.json({ pipelines: data.pipelines || [], mode: "external" });
+      return;
+    }
+    const pipelines = ensureDefaultLocalGhlPipeline(db, org, uid, now);
+    res.json({ pipelines, mode: "local" });
   })
 );
 app.get(
@@ -12403,30 +15544,50 @@ app.get(
   auth,
   asyncRoute(async (req, res) => {
     const org = orgId(req);
-    const { token, locationId } = await resolveActiveGhlToken(org);
     const q = typeof req.query.q === "string" ? req.query.q : void 0;
     const pipelineId = typeof req.query.pipelineId === "string" ? req.query.pipelineId : void 0;
-    const data = await searchGhlOpportunities(token, locationId, { query: q, pipelineId, limit: 25 });
-    res.json({ opportunities: data.opportunities || [], meta: data.meta || {} });
+    const external = await tryResolveExternalGhlToken(org);
+    if (external) {
+      const data = await searchGhlOpportunities(external.token, external.locationId, { query: q, pipelineId, limit: 25 });
+      res.json({ opportunities: data.opportunities || [], meta: data.meta || {}, mode: "external" });
+      return;
+    }
+    ensureDefaultLocalGhlPipeline(db, org, uid, now);
+    const opportunities = listLocalGhlOpportunities(db, org, { query: q, pipelineId, limit: 50 });
+    res.json({ opportunities, meta: { total: opportunities.length }, mode: "local" });
   })
 );
 app.post(
   "/api/v1/ghl/opportunities",
   auth,
+  requireFeatureEntitlement("business-hub"),
   asyncRoute(async (req, res) => {
     const payload = z.object({
-      pipelineId: z.string().min(3).max(128),
+      pipelineId: z.string().max(128).optional().default(""),
       pipelineStageId: z.string().max(128).optional(),
-      contactId: z.string().min(3).max(128),
+      contactId: z.string().max(128).optional().default(""),
       name: z.string().min(1).max(180),
       monetaryValue: z.number().min(0).max(1e8).optional(),
       status: z.enum(["open", "won", "lost", "abandoned"]).optional()
     }).parse(req.body);
     const org = orgId(req);
-    const { token, locationId } = await resolveActiveGhlToken(org);
-    const created = await createGhlOpportunity(token, locationId, payload);
-    audit(org, req.user.id, "ghl.opportunity_created", { name: payload.name });
-    res.status(201).json(created);
+    const external = await tryResolveExternalGhlToken(org);
+    if (external && payload.pipelineId && payload.contactId) {
+      const created = await createGhlOpportunity(external.token, external.locationId, {
+        pipelineId: payload.pipelineId,
+        pipelineStageId: payload.pipelineStageId,
+        contactId: payload.contactId,
+        name: payload.name,
+        monetaryValue: payload.monetaryValue,
+        status: payload.status
+      });
+      audit(org, req.user.id, "ghl.opportunity_created", { name: payload.name, mode: "external" });
+      res.status(201).json({ ...created, mode: "external" });
+      return;
+    }
+    const opportunity = createLocalGhlOpportunity(db, org, req.user.id, payload, uid, now);
+    audit(org, req.user.id, "ghl.opportunity_created", { name: payload.name, mode: "local" });
+    res.status(201).json({ opportunity, mode: "local" });
   })
 );
 app.get(
@@ -12434,26 +15595,38 @@ app.get(
   auth,
   asyncRoute(async (req, res) => {
     const org = orgId(req);
-    const { token, locationId } = await resolveActiveGhlToken(org);
     const q = typeof req.query.q === "string" ? req.query.q : void 0;
-    const data = await searchGhlConversations(token, locationId, q, 25);
-    res.json({ conversations: data.conversations || [] });
+    const external = await tryResolveExternalGhlToken(org);
+    if (external) {
+      const data = await searchGhlConversations(external.token, external.locationId, q, 25);
+      res.json({ conversations: data.conversations || [], mode: "external" });
+      return;
+    }
+    const conversations = listLocalGhlConversations(db, org, q, 50);
+    res.json({ conversations, mode: "local" });
   })
 );
 app.post(
   "/api/v1/ghl/conversations/messages",
   auth,
+  requireFeatureEntitlement("business-hub"),
   asyncRoute(async (req, res) => {
     const payload = z.object({
       type: z.enum(["Email", "SMS"]).default("Email"),
-      contactId: z.string().min(3).max(128),
+      contactId: z.string().min(1).max(128),
       subject: z.string().max(200).optional(),
       message: z.string().min(1).max(1e4)
     }).parse(req.body);
     const org = orgId(req);
-    const { token } = await resolveActiveGhlToken(org);
-    const sent = await sendGhlMessage(token, payload);
-    audit(org, req.user.id, "ghl.message_sent", { type: payload.type, contactId: payload.contactId });
+    const external = await tryResolveExternalGhlToken(org);
+    if (external) {
+      const sent2 = await sendGhlMessage(external.token, payload);
+      audit(org, req.user.id, "ghl.message_sent", { type: payload.type, contactId: payload.contactId, mode: "external" });
+      res.status(201).json({ ...sent2, mode: "external" });
+      return;
+    }
+    const sent = sendLocalGhlMessage(db, org, req.user.id, payload, uid, now);
+    audit(org, req.user.id, "ghl.message_sent", { type: payload.type, contactId: payload.contactId, mode: "local" });
     res.status(201).json(sent);
   })
 );
@@ -12462,28 +15635,211 @@ app.get(
   auth,
   asyncRoute(async (req, res) => {
     const org = orgId(req);
-    const { token, locationId } = await resolveActiveGhlToken(org);
-    const data = await listGhlCalendars(token, locationId);
-    res.json({ calendars: data.calendars || [] });
+    const external = await tryResolveExternalGhlToken(org);
+    if (external) {
+      const data = await listGhlCalendars(external.token, external.locationId);
+      res.json({ calendars: data.calendars || [], mode: "external" });
+      return;
+    }
+    const calendars = ensureDefaultLocalCalendars(db, org, uid, now);
+    res.json({ calendars, mode: "local" });
   })
+);
+app.post(
+  "/api/v1/ghl/calendars",
+  auth,
+  requireFeatureEntitlement("business-hub"),
+  (req, res) => {
+    const payload = z.object({
+      name: z.string().min(1).max(140),
+      slotDuration: z.number().int().min(5).max(240).optional().default(30),
+      description: z.string().max(400).optional().default("")
+    }).parse(req.body);
+    const org = orgId(req);
+    const calendar = createLocalCalendar(db, org, payload, uid, now);
+    audit(org, req.user.id, "ghl.calendar_created", { id: calendar.id, name: calendar.name });
+    res.status(201).json({ calendar, mode: "local" });
+  }
 );
 app.get(
   "/api/v1/ghl/invoices",
   auth,
   asyncRoute(async (req, res) => {
     const org = orgId(req);
-    const { token, locationId } = await resolveActiveGhlToken(org);
-    const data = await listGhlInvoices(token, locationId, 25);
-    res.json({ invoices: data.invoices || [] });
+    const external = await tryResolveExternalGhlToken(org);
+    if (external) {
+      const data = await listGhlInvoices(external.token, external.locationId, 25);
+      res.json({ invoices: data.invoices || [], mode: "external" });
+      return;
+    }
+    const invoices = listLocalGhlInvoices(db, org, 50);
+    res.json({ invoices, mode: "local" });
   })
 );
-app.put("/api/v1/ghl/checklist", auth, (req, res) => {
+var ghlPageSectionSchema = z.object({
+  title: z.string().max(140),
+  body: z.string().max(600),
+  metric: z.string().max(60).optional()
+});
+var ghlPageCreateSchema = z.object({
+  templateId: z.enum(["security-audit-funnel", "consulting-landing-page", "product-launch-waitlist"]).optional(),
+  name: z.string().min(1).max(140).optional(),
+  slug: z.string().max(64).optional(),
+  pageType: z.enum(["funnel", "website"]).optional(),
+  status: z.enum(["draft", "published"]).optional(),
+  headline: z.string().max(260).optional(),
+  subheadline: z.string().max(800).optional(),
+  ctaLabel: z.string().max(80).optional(),
+  ctaUrl: z.string().max(400).optional(),
+  primaryColor: z.string().max(20).optional(),
+  accentColor: z.string().max(20).optional(),
+  captureLeads: z.boolean().optional(),
+  customHtml: z.string().max(6e4).optional(),
+  sections: z.array(ghlPageSectionSchema).max(8).optional()
+});
+app.get("/api/v1/ghl/pages", auth, (req, res) => {
+  const org = orgId(req);
+  const q = typeof req.query.q === "string" ? req.query.q : "";
+  const pageType = typeof req.query.type === "string" ? req.query.type : "all";
+  const pages = listLocalGhlPages(db, org, { q, pageType });
+  res.json({ pages, mode: "local" });
+});
+app.post(
+  "/api/v1/ghl/pages",
+  auth,
+  requireFeatureEntitlement("business-hub"),
+  (req, res) => {
+    const data = ghlPageCreateSchema.parse(req.body || {});
+    const org = orgId(req);
+    const page = createLocalGhlPage(db, org, data, uid, now);
+    audit(org, req.user.id, "ghl.page_created", {
+      pageId: page.id,
+      slug: page.slug,
+      pageType: page.pageType,
+      status: page.status
+    });
+    res.status(201).json({ page, mode: "local" });
+  }
+);
+app.put(
+  "/api/v1/ghl/pages/:id",
+  auth,
+  requireFeatureEntitlement("business-hub"),
+  (req, res) => {
+    const data = ghlPageCreateSchema.partial().parse(req.body || {});
+    const org = orgId(req);
+    const page = updateLocalGhlPage(db, org, req.params.id, data, now);
+    if (!page) {
+      res.status(404).json({ error: "Page not found" });
+      return;
+    }
+    audit(org, req.user.id, "ghl.page_updated", {
+      pageId: page.id,
+      slug: page.slug,
+      status: page.status
+    });
+    res.json({ page, mode: "local" });
+  }
+);
+app.delete(
+  "/api/v1/ghl/pages/:id",
+  auth,
+  requireFeatureEntitlement("business-hub"),
+  (req, res) => {
+    const org = orgId(req);
+    const removed = deleteLocalGhlPage(db, org, req.params.id);
+    if (!removed) {
+      res.status(404).json({ error: "Page not found" });
+      return;
+    }
+    audit(org, req.user.id, "ghl.page_deleted", { pageId: req.params.id });
+    res.json({ deleted: true, id: req.params.id });
+  }
+);
+app.get("/sites/:slugOrId", (req, res) => {
+  const page = getPublishedLocalSiteBySlugOrId(db, req.params.slugOrId);
+  if (!page) {
+    res.status(404).type("html").send(
+      "<!doctype html><html><body style='font-family:sans-serif;padding:48px;text-align:center'><h1>Page Not Found</h1><p>This site is either unpublished or does not exist.</p></body></html>"
+    );
+    return;
+  }
+  recordLocalSiteVisit(db, page.id);
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' https: data:; form-action 'self'; frame-ancestors 'self' https://*.run.app https://*.aistudio.google.com;"
+  );
+  res.type("html").send(page.renderedHtml);
+});
+app.post(
+  "/api/v1/public/sites/:pageId/lead",
+  express4.urlencoded({ extended: false }),
+  (req, res) => {
+    const page = db.prepare("SELECT * FROM ghl_local_pages WHERE id = ? AND status = 'published'").get(req.params.pageId);
+    if (!page) {
+      res.status(404).json({ error: "Published page not found" });
+      return;
+    }
+    const hydratedPage = getLocalGhlPage(db, String(page.organization_id), String(page.id));
+    if (!hydratedPage) {
+      res.status(404).json({ error: "Page not found" });
+      return;
+    }
+    const body = req.body || {};
+    const parsed = z.object({
+      firstName: z.string().trim().min(1).max(100),
+      lastName: z.string().trim().max(100).optional().default(""),
+      email: z.string().trim().email().max(200),
+      phone: z.string().trim().max(40).optional().default(""),
+      company: z.string().trim().max(160).optional().default(""),
+      notes: z.string().trim().max(1e3).optional().default("")
+    }).safeParse(body);
+    if (!parsed.success) {
+      if (req.accepts("html")) {
+        res.status(400).type("html").send(
+          `<!doctype html><html><body style="font-family:sans-serif;padding:48px;max-width:560px;margin:0 auto"><h2>Please provide your name and a valid email address.</h2><p><a href="${escapeHtml(hydratedPage.livePath)}">Return to page</a></p></body></html>`
+        );
+        return;
+      }
+      res.status(400).json({ error: "Valid firstName and email are required" });
+      return;
+    }
+    const result = captureLocalSiteLead(db, hydratedPage, parsed.data, uid, now);
+    audit(hydratedPage.organizationId, null, "ghl.site_lead_captured", {
+      pageId: hydratedPage.id,
+      slug: hydratedPage.slug,
+      contactId: result.contact.id,
+      opportunityId: result.opportunity.id
+    });
+    if (!req.is("application/json") && req.accepts("html")) {
+      res.status(201).type("html").send(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>Submission Confirmed</title></head>
+<body style="font-family:Plus Jakarta Sans,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;padding:64px 24px;">
+  <div style="max-width:560px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:36px;">
+    <h1 style="margin:0 0 12px;font-size:26px;">Thank you, ${escapeHtml(parsed.data.firstName)}</h1>
+    <p style="margin:0 0 20px;color:#475569;line-height:1.6;">Your inquiry from <strong>${escapeHtml(hydratedPage.name)}</strong> has been saved directly into GoHighLevel CRM.</p>
+    <a href="${escapeHtml(hydratedPage.livePath)}" style="display:inline-block;padding:10px 18px;border-radius:8px;background:#0f172a;color:#fff;text-decoration:none;font-size:14px;font-weight:600;">Back to ${escapeHtml(hydratedPage.name)}</a>
+  </div>
+</body>
+</html>`);
+      return;
+    }
+    res.status(201).json({
+      submitted: true,
+      pageId: hydratedPage.id,
+      contactId: result.contact.id,
+      opportunityId: result.opportunity.id
+    });
+  }
+);
+app.put("/api/v1/ghl/checklist", auth, requireFeatureEntitlement("business-hub"), (req, res) => {
   const data = z.object({
     key: z.string().min(1).max(80),
     checked: z.boolean(),
     note: z.string().max(500).optional().default("")
   }).parse(req.body);
-  if (!VALID_CHECKLIST_KEYS.has(data.key)) {
+  if (!VALID_CHECKLIST_KEYS2.has(data.key)) {
     res.status(400).json({ error: "Unknown GHL checklist item key" });
     return;
   }
@@ -12847,14 +16203,15 @@ async function executeScheduledJobById(jobId, triggerSource) {
       const unpaidInvoices = db.prepare("SELECT COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total FROM business_invoices WHERE organization_id = ? AND status IN ('draft', 'sent')").get(org);
       summary = `Retainer check complete: ${activeSubs.length} active retainer(s), MRR $${mrr.toFixed(2)}, ${unpaidInvoices.count} open invoice(s) totaling $${Number(unpaidInvoices.total || 0).toFixed(2)}.`;
     } else if (actionType === "ghl_health_sync") {
-      const ghlRow = getGhlIntegrationRow(org);
-      if (!ghlRow || !ghlRow.pit_token && !ghlRow.oauth_access_token || !ghlRow.location_id) {
-        summary = "GoHighLevel sync skipped: location or token not yet configured.";
+      const external = await tryResolveExternalGhlToken(org);
+      if (!external) {
+        const pipes = ensureDefaultLocalGhlPipeline(db, org, uid, now);
+        const cals = ensureDefaultLocalCalendars(db, org, uid, now);
+        summary = `Local GoHighLevel prototype engine healthy (${pipes.length} pipeline(s), ${cals.length} calendar(s), zero API keys required).`;
       } else {
-        const resolved = await resolveActiveGhlToken(org);
-        const loc = await fetchGhlLocation(resolved.token, resolved.locationId);
+        const loc = await fetchGhlLocation(external.token, external.locationId);
         const locName = String(
-          loc.location?.name || loc.name || resolved.locationId
+          loc.location?.name || loc.name || external.locationId
         );
         db.prepare(
           "UPDATE ghl_integrations SET location_name = ?, last_tested_at = ?, last_test_status = 'ok', last_test_message = ?, updated_at = ? WHERE organization_id = ?"
@@ -13192,7 +16549,7 @@ app.get("/api/v1/business/invoices", auth, (req, res) => {
     }))
   );
 });
-app.post("/api/v1/business/invoices", auth, (req, res) => {
+app.post("/api/v1/business/invoices", auth, requireFeatureEntitlement("business-hub"), (req, res) => {
   const data = z.object({
     engagementId: z.string().max(128).optional().default(""),
     clientName: z.string().min(1).max(180),
@@ -13287,6 +16644,7 @@ app.patch("/api/v1/business/invoices/:id", auth, (req, res) => {
 app.post(
   "/api/v1/business/invoices/:id/checkout",
   auth,
+  requireFeatureEntitlement("business-hub"),
   asyncRoute(async (req, res) => {
     const org = orgId(req);
     const inv = db.prepare("SELECT * FROM business_invoices WHERE id = ? AND organization_id = ?").get(req.params.id, org);
@@ -13295,11 +16653,22 @@ app.post(
       return;
     }
     const secrets = resolveProviderSecrets(getProviderSettingsRow(org));
+    const baseUrl = resolveBaseAppUrl(req);
     if (!secrets.stripeSecretKey) {
-      res.status(400).json({ error: "Configure a Stripe Secret Key in Providers first to generate a live payment link." });
+      const localRef = `local_inv_${String(inv.id).slice(0, 8)}`;
+      const localUrl = `${baseUrl}/?local_invoice=${encodeURIComponent(String(inv.id))}`;
+      db.prepare(
+        "UPDATE business_invoices SET provider = 'artex_local', external_ref = ?, payment_url = ?, status = CASE WHEN status = 'draft' THEN 'sent' ELSE status END, updated_at = ? WHERE id = ? AND organization_id = ?"
+      ).run(localRef, localUrl, now(), inv.id, org);
+      res.json({
+        mode: "local",
+        localReady: true,
+        paymentUrl: localUrl,
+        sessionId: localRef,
+        message: "Local invoice checkout link activated (no Stripe API key required)."
+      });
       return;
     }
-    const baseUrl = resolveBaseAppUrl(req);
     const checkout = await createStripeOneTimeCheckout({
       secretKey: secrets.stripeSecretKey,
       title: `${inv.client_name}: ${inv.title}`,
@@ -13313,7 +16682,7 @@ app.post(
     db.prepare(
       "UPDATE business_invoices SET provider = 'stripe', external_ref = ?, payment_url = ?, status = CASE WHEN status = 'draft' THEN 'sent' ELSE status END, updated_at = ? WHERE id = ? AND organization_id = ?"
     ).run(checkout.sessionId, checkout.url, now(), inv.id, org);
-    res.json({ paymentUrl: checkout.url, sessionId: checkout.sessionId });
+    res.json({ mode: "stripe", paymentUrl: checkout.url, sessionId: checkout.sessionId });
   })
 );
 app.delete("/api/v1/business/invoices/:id", auth, (req, res) => {
@@ -13347,7 +16716,7 @@ app.get("/api/v1/business/subscriptions", auth, (req, res) => {
     }))
   );
 });
-app.post("/api/v1/business/subscriptions", auth, (req, res) => {
+app.post("/api/v1/business/subscriptions", auth, requireFeatureEntitlement("business-hub"), (req, res) => {
   const data = z.object({
     engagementId: z.string().max(128).optional().default(""),
     clientName: z.string().min(1).max(180),
@@ -13427,6 +16796,7 @@ app.patch("/api/v1/business/subscriptions/:id", auth, (req, res) => {
 app.post(
   "/api/v1/business/subscriptions/:id/checkout",
   auth,
+  requireFeatureEntitlement("business-hub"),
   asyncRoute(async (req, res) => {
     const org = orgId(req);
     const sub = db.prepare("SELECT * FROM business_subscriptions WHERE id = ? AND organization_id = ?").get(req.params.id, org);
@@ -13435,12 +16805,23 @@ app.post(
       return;
     }
     const secrets = resolveProviderSecrets(getProviderSettingsRow(org));
+    const baseUrl = resolveBaseAppUrl(req);
     if (!secrets.stripeSecretKey) {
-      res.status(400).json({ error: "Configure a Stripe Secret Key in Providers first to launch recurring checkout." });
+      const localRef = `local_sub_${String(sub.id).slice(0, 8)}`;
+      const localUrl = `${baseUrl}/?local_retainer=${encodeURIComponent(String(sub.id))}`;
+      db.prepare(
+        "UPDATE business_subscriptions SET provider = 'artex_local', external_ref = ?, checkout_url = ?, updated_at = ? WHERE id = ? AND organization_id = ?"
+      ).run(localRef, localUrl, now(), sub.id, org);
+      res.json({
+        mode: "local",
+        localReady: true,
+        checkoutUrl: localUrl,
+        sessionId: localRef,
+        message: "Local recurring retainer checkout link activated (no Stripe API key required)."
+      });
       return;
     }
     const intervalUnit = sub.interval_unit === "annual" ? "annual" : sub.interval_unit === "quarterly" ? "quarterly" : "monthly";
-    const baseUrl = resolveBaseAppUrl(req);
     const checkout = await createStripeRecurringCheckout({
       secretKey: secrets.stripeSecretKey,
       planName: `${sub.client_name}: ${sub.plan_name}`,
@@ -13455,7 +16836,7 @@ app.post(
     db.prepare(
       "UPDATE business_subscriptions SET provider = 'stripe', external_ref = ?, checkout_url = ?, updated_at = ? WHERE id = ? AND organization_id = ?"
     ).run(checkout.sessionId, checkout.url, now(), sub.id, org);
-    res.json({ checkoutUrl: checkout.url, sessionId: checkout.sessionId });
+    res.json({ mode: "stripe", checkoutUrl: checkout.url, sessionId: checkout.sessionId });
   })
 );
 app.delete("/api/v1/business/subscriptions/:id", auth, (req, res) => {
@@ -13489,7 +16870,7 @@ app.get("/api/v1/business/contracts", auth, (req, res) => {
     }))
   );
 });
-app.post("/api/v1/business/contracts", auth, (req, res) => {
+app.post("/api/v1/business/contracts", auth, requireFeatureEntitlement("business-hub"), (req, res) => {
   const data = z.object({
     engagementId: z.string().max(128).optional().default(""),
     clientName: z.string().min(1).max(180),
@@ -13567,7 +16948,7 @@ app.patch("/api/v1/business/contracts/:id", auth, (req, res) => {
   );
   res.json({ updated: true });
 });
-app.post("/api/v1/business/contracts/:id/sign", auth, (req, res) => {
+app.post("/api/v1/business/contracts/:id/sign", auth, requireFeatureEntitlement("business-hub"), (req, res) => {
   const data = z.object({
     signerName: z.string().min(2).max(180),
     signerEmail: z.string().email().max(254),
@@ -13646,11 +17027,12 @@ app.get("/api/v1/business/communications", auth, (req, res) => {
 app.post(
   "/api/v1/business/communications/send",
   auth,
+  requireFeatureEntitlement("business-hub"),
   asyncRoute(async (req, res) => {
     const data = z.object({
       channel: z.enum(["email", "sms", "phone"]),
       provider: z.enum(["twilio", "resend", "ghl"]),
-      recipient: z.string().min(3).max(254),
+      recipient: z.string().min(1).max(254),
       subject: z.string().max(240).optional().default(""),
       message: z.string().min(1).max(8e3)
     }).parse(req.body);
@@ -13660,90 +17042,103 @@ app.post(
     const ts = now();
     try {
       let externalId = "";
+      let mode = "local";
       if (data.provider === "twilio") {
-        if (!secrets.twilioAccountSid || !secrets.twilioAuthToken || !secrets.twilioFromNumber) {
-          throw Object.assign(
-            new Error("Twilio Account SID, Auth Token, and From Number must be configured first."),
-            { statusCode: 400 }
-          );
-        }
-        if (data.channel === "sms") {
-          const sent = await dispatchTwilioSms({
-            accountSid: secrets.twilioAccountSid,
-            authToken: secrets.twilioAuthToken,
-            fromNumber: secrets.twilioFromNumber,
-            toNumber: data.recipient.trim(),
-            body: data.message
-          });
-          externalId = sent.sid;
-        } else if (data.channel === "phone") {
-          const call = await dispatchTwilioVoiceCall({
-            accountSid: secrets.twilioAccountSid,
-            authToken: secrets.twilioAuthToken,
-            fromNumber: secrets.twilioFromNumber,
-            toNumber: data.recipient.trim(),
-            spokenMessage: data.message
-          });
-          externalId = call.sid;
+        if (secrets.twilioAccountSid && secrets.twilioAuthToken && secrets.twilioFromNumber) {
+          if (data.channel === "sms") {
+            const sent = await dispatchTwilioSms({
+              accountSid: secrets.twilioAccountSid,
+              authToken: secrets.twilioAuthToken,
+              fromNumber: secrets.twilioFromNumber,
+              toNumber: data.recipient.trim(),
+              body: data.message
+            });
+            externalId = sent.sid;
+            mode = "external";
+          } else if (data.channel === "phone") {
+            const call = await dispatchTwilioVoiceCall({
+              accountSid: secrets.twilioAccountSid,
+              authToken: secrets.twilioAuthToken,
+              fromNumber: secrets.twilioFromNumber,
+              toNumber: data.recipient.trim(),
+              spokenMessage: data.message
+            });
+            externalId = call.sid;
+            mode = "external";
+          } else {
+            externalId = `local_twilio_${logId.slice(0, 8)}`;
+          }
         } else {
-          throw Object.assign(new Error("Twilio supports sms or phone channels only."), { statusCode: 400 });
+          externalId = `local_twilio_${logId.slice(0, 8)}`;
         }
       } else if (data.provider === "resend") {
-        if (data.channel !== "email") {
-          throw Object.assign(new Error("Resend supports email delivery only."), { statusCode: 400 });
+        if (data.channel === "email" && secrets.resendApiKey && secrets.resendFromEmail && z.string().email().safeParse(data.recipient.trim()).success) {
+          const sent = await dispatchResendEmail({
+            apiKey: secrets.resendApiKey,
+            fromEmail: secrets.resendFromEmail,
+            toEmail: data.recipient.trim(),
+            subject: data.subject.trim() || "ARTEX AI Notification",
+            textBody: data.message
+          });
+          externalId = sent.id;
+          mode = "external";
+        } else {
+          externalId = `local_resend_${logId.slice(0, 8)}`;
         }
-        if (!secrets.resendApiKey || !secrets.resendFromEmail) {
-          throw Object.assign(
-            new Error("Resend API Key and Verified From Email must be configured first."),
-            { statusCode: 400 }
-          );
-        }
-        if (!z.string().email().safeParse(data.recipient.trim()).success) {
-          throw Object.assign(new Error("Valid recipient email address is required."), { statusCode: 400 });
-        }
-        const sent = await dispatchResendEmail({
-          apiKey: secrets.resendApiKey,
-          fromEmail: secrets.resendFromEmail,
-          toEmail: data.recipient.trim(),
-          subject: data.subject.trim() || "ARTEX AI Notification",
-          textBody: data.message
-        });
-        externalId = sent.id;
       } else {
-        if (data.channel === "phone") {
-          throw Object.assign(new Error("Use Twilio for direct outbound voice calls."), { statusCode: 400 });
+        const external = data.channel !== "phone" ? await tryResolveExternalGhlToken(org) : null;
+        if (external && data.channel !== "phone") {
+          const sent = await sendGhlMessage(external.token, {
+            type: data.channel === "email" ? "Email" : "SMS",
+            contactId: data.recipient.trim(),
+            subject: data.subject.trim() || void 0,
+            message: data.message
+          });
+          externalId = String(sent.messageId || sent.id || "ghl_sent");
+          mode = "external";
+        } else {
+          const localRes = sendLocalGhlMessage(
+            db,
+            org,
+            req.user.id,
+            {
+              type: data.channel === "sms" ? "SMS" : "Email",
+              contactId: data.recipient.trim(),
+              subject: data.subject.trim() || void 0,
+              message: data.message
+            },
+            uid,
+            now
+          );
+          externalId = `local_ghl_${localRes.id.slice(0, 8)}`;
         }
-        const { token } = await resolveActiveGhlToken(org);
-        const sent = await sendGhlMessage(token, {
-          type: data.channel === "email" ? "Email" : "SMS",
-          contactId: data.recipient.trim(),
-          subject: data.subject.trim() || void 0,
-          message: data.message
-        });
-        externalId = String(sent.messageId || sent.id || "ghl_sent");
       }
-      db.prepare(
-        `INSERT INTO business_comm_logs
-         (id, organization_id, channel, provider, recipient, subject, body_preview, status, external_id, error_message, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'sent', ?, '', ?)`
-      ).run(
-        logId,
-        org,
-        data.channel,
-        data.provider,
-        data.recipient.trim(),
-        data.subject.trim(),
-        data.message.slice(0, 300),
-        externalId,
-        ts
-      );
+      if (data.provider !== "ghl" || mode === "external") {
+        db.prepare(
+          `INSERT INTO business_comm_logs
+           (id, organization_id, channel, provider, recipient, subject, body_preview, status, external_id, error_message, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'sent', ?, '', ?)`
+        ).run(
+          logId,
+          org,
+          data.channel,
+          data.provider,
+          data.recipient.trim(),
+          data.subject.trim(),
+          data.message.slice(0, 300),
+          externalId,
+          ts
+        );
+      }
       audit(org, req.user.id, "business.comm_sent", {
         id: logId,
         channel: data.channel,
-        provider: data.provider
+        provider: data.provider,
+        mode
       });
       res.status(201).json({
         id: logId,
+        mode,
         channel: data.channel,
         provider: data.provider,
         recipient: data.recipient.trim(),
@@ -14722,7 +18117,7 @@ app.get("/api/v1/business/scheduler/jobs", auth, (req, res) => {
     }))
   );
 });
-app.post("/api/v1/business/scheduler/jobs", auth, (req, res) => {
+app.post("/api/v1/business/scheduler/jobs", auth, requireFeatureEntitlement("business-hub"), (req, res) => {
   const data = z.object({
     name: z.string().min(2).max(180),
     actionType: z.enum([
@@ -15172,7 +18567,100 @@ var businessHubRouter = createBusinessHubRouter(db, {
   encryptionKey: vaultEncryptionKey,
   actor: (req) => req.user?.email || req.user?.id || "local-user",
   getTenantOrgId: (req) => orgId(req),
-  schedulerIntervalMs: 3e4
+  schedulerIntervalMs: 3e4,
+  canManageConnections: (req) => {
+    const user = req.user;
+    return Boolean(user && ["owner", "admin"].includes(user.role));
+  },
+  isGeminiConfigured: () => isConfiguredSecret(process.env.GEMINI_API_KEY),
+  isFirestoreConfigured: () => fs2.existsSync(path2.join(process.cwd(), "firebase-applet-config.json")),
+  resolveProviderStates: (_req, tenantOrgId) => {
+    const settingsRow = getProviderSettingsRow(tenantOrgId);
+    const masked = buildMaskedProviderPayload(settingsRow);
+    const secrets = resolveProviderSecrets(settingsRow);
+    const ghlRow = getGhlIntegrationRow(tenantOrgId);
+    const ollamaCfg = getOrgOllamaConfig(tenantOrgId);
+    return {
+      gohighlevelConnected: Boolean(
+        (ghlRow?.pit_token || ghlRow?.oauth_access_token) && ghlRow?.location_id
+      ),
+      twilioConfigured: masked.hasTwilioCredentials,
+      resendConfigured: Boolean(secrets.resendApiKey && secrets.resendFromEmail),
+      stripeConfigured: Boolean(secrets.stripeSecretKey),
+      ollamaConfigured: Boolean(ollamaCfg?.baseUrl || ollamaCfg?.bridgeToken)
+    };
+  },
+  createExternalCrmAdapter: (_req, tenantOrgId, configStore) => {
+    const ghlRow = getGhlIntegrationRow(tenantOrgId);
+    const hasGhlRow = Boolean(
+      (ghlRow?.pit_token || ghlRow?.oauth_access_token) && ghlRow?.location_id
+    );
+    const bhRow = db.prepare(
+      "SELECT enabled, settings FROM bh_integration_settings WHERE tenant_org_id = ? AND provider IN ('gohighlevel', 'ghl') AND enabled = 1 LIMIT 1"
+    ).get(tenantOrgId);
+    const hasBhConfig = Boolean(bhRow?.enabled && bhRow?.settings && bhRow.settings !== "{}");
+    if (!hasGhlRow && !hasBhConfig) {
+      return null;
+    }
+    return {
+      async syncContacts(contacts) {
+        let token = "";
+        let locationId = "";
+        if (hasGhlRow) {
+          const resolved = await resolveActiveGhlToken(tenantOrgId);
+          token = resolved.token;
+          locationId = resolved.locationId;
+        } else {
+          const cfg = await configStore.get("gohighlevel");
+          token = cfg?.pitToken || cfg?.apiKey || cfg?.accessToken || cfg?.token || "";
+          locationId = cfg?.locationId || "";
+        }
+        if (!token || !locationId) {
+          throw new Error("GoHighLevel token and locationId are required for external sync.");
+        }
+        let synced = 0;
+        let failed = 0;
+        const errors = [];
+        for (const c of contacts) {
+          if (!c.email && !c.phone && !c.firstName && !c.lastName) continue;
+          try {
+            await createGhlContact(token, locationId, {
+              firstName: c.firstName || void 0,
+              lastName: c.lastName || void 0,
+              email: c.email || void 0,
+              phone: c.phone || void 0,
+              companyName: c.company || void 0,
+              tags: c.tags
+            });
+            synced++;
+          } catch (err) {
+            failed++;
+            if (errors.length < 3) {
+              errors.push(err instanceof Error ? err.message : "Contact sync failed");
+            }
+          }
+        }
+        return { synced, failed, ...errors.length ? { errors } : {} };
+      },
+      async testConnection() {
+        try {
+          if (hasGhlRow) {
+            const resolved = await resolveActiveGhlToken(tenantOrgId);
+            await fetchGhlLocation(resolved.token, resolved.locationId);
+            return true;
+          }
+          const cfg = await configStore.get("gohighlevel");
+          const token = cfg?.pitToken || cfg?.apiKey || cfg?.accessToken || cfg?.token || "";
+          const locationId = cfg?.locationId || "";
+          if (!token || !locationId) return false;
+          await fetchGhlLocation(token, locationId);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    };
+  }
 });
 app.get("/api/v1/workspace/counts", auth, (req, res) => {
   const org = orgId(req);
@@ -15219,6 +18707,7 @@ app.get("/api/v1/workspace/counts", auth, (req, res) => {
     totalPluginCount: ent.totalPluginCount,
     paidRevenueTotal: ent.paidRevenueTotal,
     plan: ent.plan,
+    ...ent.isPlatformAdmin ? { isPlatformAdmin: true } : {},
     activePlanPriceLabel: ent.activePlanPriceLabel,
     unlockedFeatures: ent.unlockedFeatures,
     unlockedPlugins: ent.unlockedPlugins

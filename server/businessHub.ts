@@ -8,12 +8,49 @@ import crypto, {
 import express from "express";
 import type { NextFunction, Request, Response, Router } from "express";
 import type Database from "better-sqlite3";
+import {
+  BUSINESS_HUB_RULES,
+  BusinessContact,
+  BusinessConversation,
+  BusinessHubConnectionManager,
+  BusinessOpportunity,
+  BusinessPipeline,
+  ExternalCRMAdapter,
+  IntegrationProviderKey,
+  IntegrationRegistryEntry,
+  NativeBusinessHubCRM,
+  OptionalExternalSync,
+  SecureConfigurationStore,
+  getBusinessHubReadiness,
+} from "../src/shared/businessHubNative.ts";
+import {
+  ensureDefaultLocalCalendars,
+  ensureDefaultLocalGhlPipeline,
+} from "./localGhlStore.ts";
 
 export interface BusinessHubRouterOptions {
   encryptionKey: string;
   actor: (req: Request) => string;
   getTenantOrgId: (req: Request) => string;
   schedulerIntervalMs?: number;
+  canManageConnections?: (req: Request) => boolean;
+  isGeminiConfigured?: () => boolean;
+  isFirestoreConfigured?: () => boolean;
+  resolveProviderStates?: (
+    req: Request,
+    tenantOrgId: string
+  ) => {
+    gohighlevelConnected?: boolean;
+    twilioConfigured?: boolean;
+    resendConfigured?: boolean;
+    stripeConfigured?: boolean;
+    ollamaConfigured?: boolean;
+  };
+  createExternalCrmAdapter?: (
+    req: Request,
+    tenantOrgId: string,
+    configStore: SecureConfigurationStore
+  ) => ExternalCRMAdapter | null;
 }
 
 const UUID_PATTERN =
@@ -2204,17 +2241,526 @@ export function createBusinessHubRouter(
   );
   schedulerTimer.unref?.();
 
-  // OPTIONAL INTEGRATION REGISTRY (never disables native functionality)
+  // ENCRYPTED SERVER-SIDE CONFIGURATION STORE (AES-256-GCM in SQLite)
+
+  const SUPPORTED_CONNECTION_PROVIDERS = new Set([
+    "gohighlevel",
+    "ghl",
+    "stripe",
+    "twilio",
+    "resend",
+    "ollama",
+    "gemini",
+    "firestore",
+  ]);
+
+  const normalizeProviderKey = (raw: string): string => {
+    const clean = cleanText(raw, 40).toLowerCase();
+    return clean === "ghl" ? "gohighlevel" : clean;
+  };
+
+  const buildTenantConfigStore = (
+    tenant: string,
+    bhOrgId: string | null = null
+  ): SecureConfigurationStore => ({
+    async save(provider: string, settings: Record<string, string>) {
+      const normalized = normalizeProviderKey(provider);
+      if (!options.encryptionKey) {
+        throw new Error("VAULT_ENCRYPTION_KEY_NOT_CONFIGURED");
+      }
+      const cleanSettings: Record<string, string> = {};
+      for (const [k, v] of Object.entries(settings)) {
+        const cleanK = cleanText(k, 120);
+        const cleanV = typeof v === "string" ? v.trim().slice(0, 8000) : "";
+        if (cleanK && cleanV) cleanSettings[cleanK] = cleanV;
+      }
+      const sealed = encryptVault(JSON.stringify(cleanSettings), options.encryptionKey);
+      const envelope = JSON.stringify({
+        __encryptedV1: true,
+        iv: sealed.iv.toString("base64"),
+        tag: sealed.tag.toString("base64"),
+        data: sealed.encrypted.toString("base64"),
+        keys: Object.keys(cleanSettings),
+      });
+      const ts = nowIso();
+      db.prepare(
+        `INSERT INTO bh_integration_settings
+         (id, tenant_org_id, organization_id, provider, enabled, settings, updated_at)
+         VALUES (?, ?, ?, ?, 1, ?, ?)
+         ON CONFLICT (tenant_org_id, provider)
+         DO UPDATE SET enabled = 1, settings = excluded.settings, updated_at = excluded.updated_at`
+      ).run(newUuid(), tenant, bhOrgId, normalized, envelope, ts);
+    },
+    async get(provider: string) {
+      const normalized = normalizeProviderKey(provider);
+      const candidates =
+        normalized === "gohighlevel" ? ["gohighlevel", "ghl"] : [normalized];
+      const placeholders = candidates.map(() => "?").join(", ");
+      const row = db
+        .prepare(
+          `SELECT settings FROM bh_integration_settings
+           WHERE tenant_org_id = ? AND provider IN (${placeholders}) AND enabled = 1
+           ORDER BY updated_at DESC LIMIT 1`
+        )
+        .get(tenant, ...candidates) as { settings: string } | undefined;
+      if (!row?.settings) return null;
+      const parsed = safeJsonParse<Record<string, unknown>>(row.settings, {});
+      if (parsed.__encryptedV1 === true && typeof parsed.data === "string") {
+        if (!options.encryptionKey) return null;
+        try {
+          const decrypted = decryptVault(
+            Buffer.from(parsed.data, "base64"),
+            Buffer.from(String(parsed.iv || ""), "base64"),
+            Buffer.from(String(parsed.tag || ""), "base64"),
+            options.encryptionKey
+          );
+          const inner = safeJsonParse<Record<string, string>>(decrypted, {});
+          return Object.keys(inner).length > 0 ? inner : null;
+        } catch {
+          return null;
+        }
+      }
+      const legacyOut: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === "string" && v.trim()) {
+          legacyOut[k] = v.trim();
+        }
+      }
+      return Object.keys(legacyOut).length > 0 ? legacyOut : null;
+    },
+  });
+
+  const getStoredProviderKeys = (tenant: string, provider: string): string[] => {
+    const candidates = provider === "gohighlevel" ? ["gohighlevel", "ghl"] : [provider];
+    const placeholders = candidates.map(() => "?").join(", ");
+    const row = db
+      .prepare(
+        `SELECT enabled, settings FROM bh_integration_settings
+         WHERE tenant_org_id = ? AND provider IN (${placeholders})
+         ORDER BY updated_at DESC LIMIT 1`
+      )
+      .get(tenant, ...candidates) as { enabled: number; settings: string } | undefined;
+    if (!row || !row.enabled) return [];
+    const parsed = safeJsonParse<Record<string, unknown>>(row.settings, {});
+    if (Array.isArray(parsed.keys)) {
+      return parsed.keys.filter((k): k is string => typeof k === "string" && k.length > 0);
+    }
+    return Object.entries(parsed)
+      .filter(([, v]) => typeof v === "string" && v.trim().length > 0)
+      .map(([k]) => k);
+  };
+
+  const hydrateTenantCRM = (tenant: string): NativeBusinessHubCRM => {
+    const crm = new NativeBusinessHubCRM();
+
+    const contactRows = db
+      .prepare("SELECT * FROM bh_contacts WHERE tenant_org_id = ? ORDER BY created_at DESC LIMIT 500")
+      .all(tenant) as Array<Record<string, unknown>>;
+    for (const r of contactRows) {
+      const contact: BusinessContact = {
+        id: String(r.id),
+        firstName: String(r.first_name || ""),
+        lastName: String(r.last_name || ""),
+        email: r.email ? String(r.email) : undefined,
+        phone: r.phone ? String(r.phone) : undefined,
+        company: r.company ? String(r.company) : undefined,
+        tags: safeJsonParse<string[]>(r.tags, []),
+        customFields: safeJsonParse<Record<string, unknown>>(r.custom_fields, {}),
+        createdAt: String(r.created_at),
+        updatedAt: String(r.updated_at),
+      };
+      crm.hydrateContact(contact);
+    }
+
+    const pipelineRows = db
+      .prepare("SELECT * FROM bh_pipelines WHERE tenant_org_id = ? ORDER BY created_at DESC LIMIT 100")
+      .all(tenant) as Array<Record<string, unknown>>;
+    const stageStmt = db.prepare(
+      "SELECT * FROM bh_pipeline_stages WHERE pipeline_id = ? ORDER BY position ASC"
+    );
+    for (const p of pipelineRows) {
+      const stages = (stageStmt.all(String(p.id)) as Array<Record<string, unknown>>).map((s) => ({
+        id: String(s.id),
+        name: String(s.name),
+        position: Number(s.position || 0),
+      }));
+      const pipeline: BusinessPipeline = {
+        id: String(p.id),
+        name: String(p.name),
+        stages,
+      };
+      crm.createPipeline(pipeline);
+    }
+
+    const dealRows = db
+      .prepare("SELECT * FROM bh_deals WHERE tenant_org_id = ? ORDER BY created_at DESC LIMIT 500")
+      .all(tenant) as Array<Record<string, unknown>>;
+    for (const d of dealRows) {
+      const st = String(d.status || "open");
+      const normalizedStatus: "open" | "won" | "lost" =
+        st === "won" || st === "lost" ? st : "open";
+      const opp: BusinessOpportunity = {
+        id: String(d.id),
+        contactId: d.contact_id ? String(d.contact_id) : "",
+        name: String(d.name),
+        pipelineId: d.pipeline_id ? String(d.pipeline_id) : "",
+        stageId: d.stage_id ? String(d.stage_id) : "",
+        monetaryValue: Number(d.value || 0),
+        status: normalizedStatus,
+        createdAt: String(d.created_at),
+        updatedAt: String(d.updated_at),
+      };
+      crm.hydrateOpportunity(opp);
+    }
+
+    const commRows = db
+      .prepare("SELECT * FROM bh_communications WHERE tenant_org_id = ? ORDER BY created_at ASC LIMIT 500")
+      .all(tenant) as Array<Record<string, unknown>>;
+    const convoMap = new Map<string, BusinessConversation>();
+    for (const c of commRows) {
+      const contactId = c.contact_id ? String(c.contact_id) : "unassigned";
+      const rawCh = String(c.channel || "internal");
+      const ch: BusinessConversation["channel"] =
+        rawCh === "email" || rawCh === "sms"
+          ? rawCh
+          : rawCh === "call"
+          ? "phone"
+          : rawCh === "chat"
+          ? "chat"
+          : "internal";
+      const key = `${contactId}::${ch}`;
+      let conv = convoMap.get(key);
+      if (!conv) {
+        conv = {
+          id: `conv_${key}`,
+          contactId,
+          channel: ch,
+          messages: [],
+        };
+        convoMap.set(key, conv);
+      }
+      conv.messages.push({
+        id: String(c.id),
+        body: String(c.body || ""),
+        direction: c.direction === "inbound" ? "inbound" : "outbound",
+        timestamp: String(c.created_at),
+      });
+    }
+    for (const conv of convoMap.values()) {
+      crm.hydrateConversation(conv);
+    }
+
+    return crm;
+  };
+
+  // GOHIGHLEVEL-COMPATIBLE LOCAL-FIRST READINESS, OPPORTUNITIES & CONVERSATIONS
+
+  router.get(
+    "/readiness",
+    asyncHandler((req, res) => {
+      const tenant = options.getTenantOrgId(req);
+      const externalStates = options.resolveProviderStates?.(req, tenant) ?? {};
+
+      const ghlKeys = getStoredProviderKeys(tenant, "gohighlevel");
+      const twilioKeys = getStoredProviderKeys(tenant, "twilio");
+      const resendKeys = getStoredProviderKeys(tenant, "resend");
+      const stripeKeys = getStoredProviderKeys(tenant, "stripe");
+      const ollamaKeys = getStoredProviderKeys(tenant, "ollama");
+      const geminiKeys = getStoredProviderKeys(tenant, "gemini");
+      const firestoreKeys = getStoredProviderKeys(tenant, "firestore");
+
+      const ghlActive = Boolean(externalStates.gohighlevelConnected || ghlKeys.length > 0);
+      const twilioActive = Boolean(externalStates.twilioConfigured || twilioKeys.length > 0);
+      const resendActive = Boolean(externalStates.resendConfigured || resendKeys.length > 0);
+      const stripeActive = Boolean(externalStates.stripeConfigured || stripeKeys.length > 0);
+      const ollamaActive = Boolean(externalStates.ollamaConfigured || ollamaKeys.length > 0);
+      const geminiActive = Boolean(options.isGeminiConfigured?.() || geminiKeys.length > 0);
+      const firestoreActive = Boolean(options.isFirestoreConfigured?.() || firestoreKeys.length > 0);
+
+      const overrides: Partial<Record<IntegrationProviderKey, Partial<IntegrationRegistryEntry>>> = {
+        gohighlevel: {
+          status: "ACTIVE",
+          configuredKeys: ghlKeys,
+          detail: ghlActive
+            ? "Local-First Native CRM active + GoHighLevel external sync connected."
+            : "Local reverse-engineered GoHighLevel engine active (zero API keys or tokens required).",
+        },
+        twilio: {
+          status: twilioActive ? "ACTIVE" : "LOCAL_MODE",
+          configuredKeys: twilioKeys,
+        },
+        resend: {
+          status: resendActive ? "ACTIVE" : "LOCAL_MODE",
+          configuredKeys: resendKeys,
+        },
+        stripe: {
+          status: "ACTIVE",
+          configuredKeys: stripeKeys,
+        },
+        ollama: {
+          status: ollamaActive ? "ACTIVE" : "LOCAL_MODE",
+          configuredKeys: ollamaKeys,
+        },
+        gemini: {
+          status: geminiActive ? "ACTIVE" : "LOCAL_MODE",
+          configuredKeys: geminiKeys,
+        },
+        firestore: {
+          status: firestoreActive ? "ACTIVE" : "LOCAL_MODE",
+          configuredKeys: firestoreKeys,
+        },
+        microphone: {
+          status: "ACTIVE",
+        },
+      };
+
+      const crm = hydrateTenantCRM(tenant);
+      const readiness = getBusinessHubReadiness(overrides);
+
+      res.json({
+        ...readiness,
+        crmDashboard: crm.getDashboard(),
+        rules: BUSINESS_HUB_RULES,
+      });
+    })
+  );
+
+  router.get(
+    "/opportunities",
+    asyncHandler((req, res) => {
+      const tenant = options.getTenantOrgId(req);
+      const crm = hydrateTenantCRM(tenant);
+      res.json(crm.getOpportunities());
+    })
+  );
+
+  router.post(
+    "/opportunities",
+    asyncHandler((req, res) => {
+      const tenant = options.getTenantOrgId(req);
+      const name = cleanText(req.body?.name, 200);
+      if (!name) {
+        res.status(400).json({ error: "NAME_REQUIRED" });
+        return;
+      }
+
+      const id = newUuid();
+      const ts = nowIso();
+      const bhOrgId = ownOrgId(tenant, req.body?.organization_id);
+      const contactId = ownContactId(tenant, req.body?.contactId ?? req.body?.contact_id);
+      const pipelineId = ownPipelineId(tenant, req.body?.pipelineId ?? req.body?.pipeline_id);
+      const stageId = ownStageId(tenant, req.body?.stageId ?? req.body?.stage_id);
+      const monetaryValue = Math.max(0, numberValue(req.body?.monetaryValue ?? req.body?.value, 0));
+      const rawStatus = cleanText(req.body?.status, 30);
+      const status = rawStatus === "won" || rawStatus === "lost" ? rawStatus : "open";
+
+      db.prepare(
+        `INSERT INTO bh_deals
+         (id, tenant_org_id, organization_id, contact_id, pipeline_id, stage_id, name, description, value, currency, status, expected_close_date, custom_fields, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, NULL, '{}', ?, ?)`
+      ).run(
+        id,
+        tenant,
+        bhOrgId,
+        contactId,
+        pipelineId,
+        stageId,
+        name,
+        cleanText(req.body?.description, 2000),
+        monetaryValue,
+        status,
+        ts,
+        ts
+      );
+
+      audit(req, tenant, bhOrgId, "create", "opportunity", id);
+      res.status(201).json({
+        id,
+        contactId: contactId || "",
+        name,
+        pipelineId: pipelineId || "",
+        stageId: stageId || "",
+        monetaryValue,
+        status,
+        createdAt: ts,
+        updatedAt: ts,
+      } satisfies BusinessOpportunity);
+    })
+  );
+
+  router.get(
+    "/conversations",
+    asyncHandler((req, res) => {
+      const tenant = options.getTenantOrgId(req);
+      const crm = hydrateTenantCRM(tenant);
+      res.json(crm.getConversations());
+    })
+  );
+
+  router.post(
+    "/conversations",
+    asyncHandler((req, res) => {
+      const tenant = options.getTenantOrgId(req);
+      const contactId = ownContactId(tenant, req.body?.contactId ?? req.body?.contact_id);
+      const rawChannel = cleanText(req.body?.channel, 20) || "internal";
+      const channel = ["internal", "email", "sms", "phone", "chat"].includes(rawChannel)
+        ? (rawChannel as BusinessConversation["channel"])
+        : "internal";
+      const body = cleanText(req.body?.body, 20_000);
+      if (!body) {
+        res.status(400).json({ error: "MESSAGE_BODY_REQUIRED" });
+        return;
+      }
+
+      const dbChannel = channel === "phone" ? "call" : channel === "chat" ? "internal" : channel;
+      const direction = req.body?.direction === "inbound" ? "inbound" : "outbound";
+      const id = newUuid();
+      const ts = nowIso();
+      const bhOrgId = ownOrgId(tenant, req.body?.organization_id);
+
+      db.prepare(
+        `INSERT INTO bh_communications
+         (id, tenant_org_id, organization_id, contact_id, channel, direction, subject, body, status, provider, metadata, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'logged', 'native', ?, ?)`
+      ).run(
+        id,
+        tenant,
+        bhOrgId,
+        contactId,
+        dbChannel,
+        direction,
+        cleanText(req.body?.subject, 300),
+        body,
+        JSON.stringify({ ghlCompatibleChannel: channel }),
+        ts
+      );
+
+      audit(req, tenant, bhOrgId, "create", "conversation_message", id, { channel });
+      res.status(201).json({
+        id: `conv_${contactId || "unassigned"}::${channel}`,
+        contactId: contactId || "",
+        channel,
+        messages: [
+          {
+            id,
+            body,
+            direction,
+            timestamp: ts,
+          },
+        ],
+      } satisfies BusinessConversation);
+    })
+  );
+
+  // CONNECTION MANAGER (encrypted server-side SQLite vault; secrets never leave server)
+
+  router.get(
+    "/connections/:provider/status",
+    asyncHandler(async (req, res) => {
+      const tenant = options.getTenantOrgId(req);
+      const rawProvider = cleanText(req.params.provider, 40).toLowerCase();
+      if (!SUPPORTED_CONNECTION_PROVIDERS.has(rawProvider)) {
+        res.status(400).json({ error: "UNSUPPORTED_PROVIDER" });
+        return;
+      }
+      const manager = new BusinessHubConnectionManager(buildTenantConfigStore(tenant));
+      const status = await manager.getStatus(normalizeProviderKey(rawProvider));
+      res.json({
+        ...status,
+        startupBlocked: false,
+        nativeFeaturesRemainAvailable: true,
+      });
+    })
+  );
+
+  const handleSaveConnection = async (req: Request, res: Response) => {
+    if (options.canManageConnections && !options.canManageConnections(req)) {
+      res.status(403).json({ error: "Administrator permission required" });
+      return;
+    }
+    const tenant = options.getTenantOrgId(req);
+    const rawProvider = cleanText(req.params.provider || req.body?.provider, 40).toLowerCase();
+    if (!SUPPORTED_CONNECTION_PROVIDERS.has(rawProvider)) {
+      res.status(400).json({ error: "UNSUPPORTED_PROVIDER" });
+      return;
+    }
+    const rawSettings = req.body?.settings;
+    if (!rawSettings || typeof rawSettings !== "object" || Array.isArray(rawSettings)) {
+      res.status(400).json({ error: "INVALID_SETTINGS_OBJECT" });
+      return;
+    }
+    const settingsRecord: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawSettings as Record<string, unknown>)) {
+      if (typeof v === "string" && v.trim()) {
+        settingsRecord[k] = v.trim();
+      }
+    }
+    if (Object.keys(settingsRecord).length === 0) {
+      res.status(400).json({ error: "CONFIGURATION_SETTINGS_REQUIRED" });
+      return;
+    }
+
+    const bhOrgId = ownOrgId(tenant, req.body?.organization_id);
+    const store = buildTenantConfigStore(tenant, bhOrgId);
+    const manager = new BusinessHubConnectionManager(store);
+    const summary = await manager.saveConfiguration(normalizeProviderKey(rawProvider), settingsRecord);
+    audit(req, tenant, bhOrgId, "configure", "connection", summary.provider, {
+      keysPresent: summary.keysPresent,
+    });
+    res.json({
+      ...summary,
+      encryptedAtRest: true,
+      startupBlocked: false,
+      nativeFeaturesRemainAvailable: true,
+    });
+  };
+
+  router.post("/connections", asyncHandler(handleSaveConnection));
+  router.put("/connections/:provider", asyncHandler(handleSaveConnection));
+
+  // LOCAL + OPTIONAL EXTERNAL CRM SYNC
+
+  router.post(
+    "/sync",
+    asyncHandler(async (req, res) => {
+      const tenant = options.getTenantOrgId(req);
+      ensureDefaultLocalGhlPipeline(db, tenant, newUuid, nowIso);
+      ensureDefaultLocalCalendars(db, tenant, newUuid, nowIso);
+      const crm = hydrateTenantCRM(tenant);
+      const store = buildTenantConfigStore(tenant);
+      const adapter = options.createExternalCrmAdapter?.(req, tenant, store) ?? null;
+      const syncEngine = new OptionalExternalSync(crm, adapter);
+      const result = await syncEngine.sync();
+
+      audit(req, tenant, null, "sync", "local_crm", "gohighlevel", {
+        mode: result.mode,
+        externalSync: result.externalSync,
+        synced: result.synced,
+        failed: result.failed,
+      });
+
+      res.json({
+        ...result,
+        dashboard: crm.getDashboard(),
+        rules: BUSINESS_HUB_RULES,
+      });
+    })
+  );
+
+  // INTEGRATION REGISTRY (zero API key blockers; local prototype active)
 
   router.get(
     "/integrations",
     asyncHandler((_req, res) => {
       res.json([
         { id: "native", name: "ARTEX Native Business Engine", status: "active", required: true },
-        { id: "ghl", name: "GoHighLevel Compatibility", status: "optional", required: false },
-        { id: "stripe", name: "Stripe", status: "optional", required: false },
-        { id: "twilio", name: "Twilio", status: "optional", required: false },
-        { id: "resend", name: "Resend", status: "optional", required: false },
+        { id: "ghl", name: "GoHighLevel Local CRM Prototype", status: "active", required: false },
+        { id: "stripe", name: "Paygate & Local Billing Engine", status: "active", required: false },
+        { id: "twilio", name: "Phone & SMS (Local Log)", status: "local_active", required: false },
+        { id: "resend", name: "Email Delivery (Local Log)", status: "local_active", required: false },
+        { id: "ollama", name: "Local Ollama AI", status: "local_active", required: false },
+        { id: "gemini", name: "Gemini", status: "active", required: false },
+        { id: "firestore", name: "Cross Device Synchronization", status: "active", required: false },
       ]);
     })
   );
@@ -2223,23 +2769,46 @@ export function createBusinessHubRouter(
     "/integrations/:provider",
     asyncHandler((req, res) => {
       const tenant = options.getTenantOrgId(req);
-      const provider = cleanText(req.params.provider, 40);
+      const rawProvider = cleanText(req.params.provider, 40).toLowerCase();
+      const normalized = normalizeProviderKey(rawProvider);
       const row = db
         .prepare(
-          "SELECT provider, enabled, settings, updated_at FROM bh_integration_settings WHERE tenant_org_id = ? AND provider = ?"
+          `SELECT provider, enabled, settings, updated_at FROM bh_integration_settings
+           WHERE tenant_org_id = ? AND provider IN (?, ?)
+           ORDER BY updated_at DESC LIMIT 1`
         )
-        .get(tenant, provider) as
+        .get(tenant, rawProvider, normalized) as
         | { provider: string; enabled: number; settings: string; updated_at: string }
         | undefined;
 
+      const parsed = row ? safeJsonParse<Record<string, unknown>>(row.settings, {}) : {};
+      const redactedSettings: Record<string, unknown> = {};
+      if (parsed.__encryptedV1 === true && Array.isArray(parsed.keys)) {
+        for (const keyName of parsed.keys) {
+          if (typeof keyName === "string") {
+            redactedSettings[keyName] = "[ENCRYPTED]";
+          }
+        }
+      } else {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (/secret|token|key|password|auth|sid/i.test(k)) {
+            redactedSettings[k] = v ? "[MASKED]" : "";
+          } else {
+            redactedSettings[k] = v;
+          }
+        }
+      }
+
       res.json({
-        provider,
+        provider: rawProvider,
         nativeFeaturesRemainAvailable: true,
+        credentialsExposed: false,
         configuration: row
           ? {
               provider: row.provider,
               enabled: Boolean(row.enabled),
-              settings: safeJsonParse<Record<string, unknown>>(row.settings, {}),
+              settings: redactedSettings,
+              keysPresent: getStoredProviderKeys(tenant, normalized),
               updated_at: row.updated_at,
             }
           : null,
@@ -2249,21 +2818,42 @@ export function createBusinessHubRouter(
 
   router.put(
     "/integrations/:provider",
-    asyncHandler((req, res) => {
+    asyncHandler(async (req, res) => {
       const tenant = options.getTenantOrgId(req);
-      const provider = cleanText(req.params.provider, 40);
-      const allowed = ["ghl", "stripe", "twilio", "resend"];
-      if (!allowed.includes(provider)) {
+      const rawProvider = cleanText(req.params.provider, 40).toLowerCase();
+      if (!SUPPORTED_CONNECTION_PROVIDERS.has(rawProvider)) {
         res.status(400).json({ error: "UNSUPPORTED_PROVIDER" });
         return;
       }
+      const provider = normalizeProviderKey(rawProvider);
 
       const id = newUuid();
       const ts = nowIso();
       const bhOrgId = ownOrgId(tenant, req.body?.organization_id);
       const enabled = req.body?.enabled ? 1 : 0;
-      const settingsJson = JSON.stringify(req.body?.settings ?? {});
+      const incoming = req.body?.settings;
 
+      if (enabled && incoming && typeof incoming === "object" && !Array.isArray(incoming)) {
+        const stringValues: Record<string, string> = {};
+        for (const [k, v] of Object.entries(incoming as Record<string, unknown>)) {
+          if (typeof v === "string" && v.trim() && v !== "[ENCRYPTED]" && v !== "[MASKED]") {
+            stringValues[k] = v.trim();
+          }
+        }
+        if (Object.keys(stringValues).length > 0 && options.encryptionKey) {
+          await buildTenantConfigStore(tenant, bhOrgId).save(provider, stringValues);
+          res.json({
+            provider: rawProvider,
+            enabled: true,
+            updated_at: ts,
+            encryptedAtRest: true,
+            nativeFeaturesRemainAvailable: true,
+          });
+          return;
+        }
+      }
+
+      const settingsJson = JSON.stringify(incoming ?? {});
       db.prepare(
         `INSERT INTO bh_integration_settings
          (id, tenant_org_id, organization_id, provider, enabled, settings, updated_at)
@@ -2273,7 +2863,7 @@ export function createBusinessHubRouter(
       ).run(id, tenant, bhOrgId, provider, enabled, settingsJson, ts);
 
       res.json({
-        provider,
+        provider: rawProvider,
         enabled: Boolean(enabled),
         updated_at: ts,
         nativeFeaturesRemainAvailable: true,

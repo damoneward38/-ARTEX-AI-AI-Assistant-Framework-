@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { AlertCircle, CheckCircle2, Clock, Play, RefreshCw, Trash2, XCircle } from 'lucide-react';
 import { TranslationBundle } from '../../i18n/translations';
 import { apiRequest } from '../../lib/api';
+import { markLocalMirrorDeleted } from '../../lib/cloudSync';
 import {
   loadUserDraft,
   notifyWorkspaceUpdated,
@@ -183,6 +184,7 @@ export const TasksView: React.FC<TasksViewProps> = ({ token, userId, t, deleteLa
     setError(null);
     try {
       await apiRequest(`/tasks/${id}`, token, { method: 'DELETE' });
+      markLocalMirrorDeleted(userId, 'tasks', id);
       await loadData();
       notifyWorkspaceUpdated('tasks');
     } catch (err) {

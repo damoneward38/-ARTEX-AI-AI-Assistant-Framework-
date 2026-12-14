@@ -50,6 +50,27 @@ import {
   sendGhlMessage,
   timingSafeTokenMatch,
 } from "./server/ghl.ts";
+import {
+  captureLocalSiteLead,
+  createLocalCalendar,
+  createLocalGhlContact,
+  createLocalGhlOpportunity,
+  createLocalGhlPage,
+  deleteLocalGhlPage,
+  ensureDefaultLocalCalendars,
+  ensureDefaultLocalGhlPipeline,
+  escapeHtml,
+  getLocalGhlPage,
+  getPublishedLocalSiteBySlugOrId,
+  listLocalGhlContacts,
+  listLocalGhlConversations,
+  listLocalGhlInvoices,
+  listLocalGhlOpportunities,
+  listLocalGhlPages,
+  recordLocalSiteVisit,
+  sendLocalGhlMessage,
+  updateLocalGhlPage,
+} from "./server/localGhlStore.ts";
 import type {
   PipelineId,
   PipelineSSEEvent,
@@ -347,6 +368,37 @@ CREATE TABLE IF NOT EXISTS ghl_checklist_state (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (organization_id, item_key)
 );
+CREATE TABLE IF NOT EXISTS ghl_local_calendars (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  slot_duration INTEGER NOT NULL DEFAULT 30,
+  description TEXT NOT NULL DEFAULT '',
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ghl_local_pages (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  page_type TEXT NOT NULL DEFAULT 'funnel',
+  status TEXT NOT NULL DEFAULT 'draft',
+  headline TEXT NOT NULL DEFAULT '',
+  subheadline TEXT NOT NULL DEFAULT '',
+  cta_label TEXT NOT NULL DEFAULT 'Request Assessment',
+  cta_url TEXT NOT NULL DEFAULT '#lead-form',
+  primary_color TEXT NOT NULL DEFAULT '#00B8D4',
+  accent_color TEXT NOT NULL DEFAULT '#0F172A',
+  capture_leads INTEGER NOT NULL DEFAULT 1,
+  custom_html TEXT NOT NULL DEFAULT '',
+  sections_json TEXT NOT NULL DEFAULT '[]',
+  visits INTEGER NOT NULL DEFAULT 0,
+  submissions INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(organization_id, slug)
+);
 CREATE TABLE IF NOT EXISTS business_engagements (
   id TEXT PRIMARY KEY,
   organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -598,11 +650,79 @@ if (!invoiceCols.some((c) => c.name === "metadata_json")) {
   db.exec("ALTER TABLE business_invoices ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'");
 }
 
+const PLATFORM_ADMIN_EMAILS = new Set(
+  [
+    "damoneward38@gmail.com",
+    ...(process.env.ARTEX_ADMIN_EMAILS || "").split(","),
+  ]
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean)
+);
+
+function isPlatformAdminEmail(email?: string | null): boolean {
+  if (!email) return false;
+  return PLATFORM_ADMIN_EMAILS.has(email.trim().toLowerCase());
+}
+
+const ensuredAdminOrgs = new Set<string>();
+
+function ensurePlatformAdminAccess(user: {
+  id: string;
+  organization_id: string;
+  email: string;
+  role: string;
+}): void {
+  if (!isPlatformAdminEmail(user.email)) return;
+
+  if (user.role !== "owner") {
+    db.prepare("UPDATE users SET role = 'owner' WHERE id = ?").run(user.id);
+    user.role = "owner";
+  }
+
+  if (ensuredAdminOrgs.has(user.organization_id)) return;
+
+  const ts = now();
+  const orgRow = db
+    .prepare("SELECT plan FROM organizations WHERE id = ?")
+    .get(user.organization_id) as { plan?: string } | undefined;
+
+  const grantTx = db.transaction(() => {
+    if (!orgRow || orgRow.plan === "free") {
+      db.prepare("UPDATE organizations SET plan = 'core-enterprise' WHERE id = ?").run(
+        user.organization_id
+      );
+    }
+    const upsertEnt = db.prepare(
+      `INSERT INTO organization_entitlements (id, organization_id, item_type, item_id, invoice_id, amount, status, granted_at)
+       VALUES (?, ?, ?, ?, 'platform_admin_grant', 0, 'active', ?)
+       ON CONFLICT(organization_id, item_type, item_id)
+       DO UPDATE SET status = 'active'`
+    );
+    upsertEnt.run(uid(), user.organization_id, "plan", "core-enterprise", ts);
+    upsertEnt.run(uid(), user.organization_id, "bundle", "enterprise", ts);
+    upsertEnt.run(uid(), user.organization_id, "addon", "sla-dedicated", ts);
+    for (const feat of STANDALONE_FEATURE_SKUS) {
+      upsertEnt.run(uid(), user.organization_id, "feature", feat.id, ts);
+    }
+  });
+  grantTx();
+  ensuredAdminOrgs.add(user.organization_id);
+}
+
+function orgHasPlatformAdmin(org: string): boolean {
+  const rows = db
+    .prepare("SELECT email FROM users WHERE organization_id = ?")
+    .all(org) as Array<{ email: string }>;
+  return rows.some((r) => isPlatformAdminEmail(r.email));
+}
+
 function resolveOrgEntitlements(org: string): OrgEntitlementSummary {
   const orgRow = db
     .prepare("SELECT plan FROM organizations WHERE id = ?")
     .get(org) as { plan?: string } | undefined;
-  const plan = (orgRow?.plan || "free") as PlanId;
+  const isPlatformAdmin = orgHasPlatformAdmin(org);
+  const rawPlan = (orgRow?.plan || "free") as PlanId;
+  const plan: PlanId = isPlatformAdmin && rawPlan === "free" ? "core-enterprise" : rawPlan;
 
   const entRows = db
     .prepare(
@@ -627,6 +747,13 @@ function resolveOrgEntitlements(org: string): OrgEntitlementSummary {
   }));
 
   const unlocked = computeUnlockedState(plan, activeEntitlements);
+  const effectiveFeatures: WorkspaceFeatureKey[] = isPlatformAdmin
+    ? STANDALONE_FEATURE_SKUS.map((f) => f.id)
+    : unlocked.unlockedFeatures;
+  const effectivePlugins = isPlatformAdmin ? [...PLUGIN_IDS] : unlocked.unlockedPlugins;
+  const effectiveBundles = isPlatformAdmin
+    ? (["starter", "growth", "enterprise"] as const)
+    : unlocked.unlockedBundles;
   const invStats = db
     .prepare(
       "SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total FROM business_invoices WHERE organization_id = ? AND status = 'paid'"
@@ -652,13 +779,16 @@ function resolveOrgEntitlements(org: string): OrgEntitlementSummary {
 
   return {
     plan,
-    isPaid: unlocked.isPaid,
-    unlockedFeatures: unlocked.unlockedFeatures,
-    unlockedPlugins: unlocked.unlockedPlugins,
-    unlockedBundles: unlocked.unlockedBundles,
-    unlockedPluginCount: unlocked.unlockedPlugins.length,
+    isPaid: isPlatformAdmin || unlocked.isPaid,
+    ...(isPlatformAdmin ? { isPlatformAdmin: true } : {}),
+    unlockedFeatures: effectiveFeatures,
+    unlockedPlugins: effectivePlugins,
+    unlockedBundles: [...effectiveBundles],
+    unlockedPluginCount: effectivePlugins.length,
     totalPluginCount: PLUGIN_IDS.length,
-    activePlanPriceLabel: getPlanDisplayPrice(plan, unlocked.unlockedBundles),
+    activePlanPriceLabel: isPlatformAdmin
+      ? "Admin · Full Access"
+      : getPlanDisplayPrice(plan, unlocked.unlockedBundles),
     paidInvoicesCount: Number(invStats?.cnt || 0) + bhPaidCount,
     paidRevenueTotal: Number((Number(invStats?.total || 0) + bhPaidTotal).toFixed(2)),
     activeEntitlements,
@@ -702,6 +832,10 @@ function fulfillCheckoutItems(
 
 function requireFeatureEntitlement(feature: WorkspaceFeatureKey) {
   return (req: AuthedRequest, res: Response, next: NextFunction) => {
+    if (isPlatformAdminEmail(req.user?.email)) {
+      next();
+      return;
+    }
     const org = orgId(req);
     const summary = resolveOrgEntitlements(org);
     if (summary.unlockedFeatures.includes(feature)) {
@@ -769,6 +903,15 @@ const uid = (): string => crypto.randomUUID();
 const sha256 = (value: string): string =>
   crypto.createHash("sha256").update(value).digest("hex");
 
+for (const adminEmail of PLATFORM_ADMIN_EMAILS) {
+  const existingAdmins = db
+    .prepare("SELECT id, organization_id, email, role FROM users WHERE LOWER(email) = ?")
+    .all(adminEmail) as AuthenticatedUser[];
+  for (const adminUser of existingAdmins) {
+    ensurePlatformAdminAccess(adminUser);
+  }
+}
+
 const audit = (
   org: string | null,
   user: string | null,
@@ -788,7 +931,14 @@ const audit = (
 const app = express();
 app.set("trust proxy", 1);
 
-app.use(helmet({ contentSecurityPolicy: false, frameguard: false }));
+app.use(
+  helmet({
+    contentSecurityPolicy: false,
+    frameguard: false,
+    crossOriginOpenerPolicy: false,
+    crossOriginResourcePolicy: false,
+  })
+);
 
 const allowedOrigins = new Set<string>(
   [
@@ -1120,6 +1270,7 @@ const auth = (req: AuthedRequest, res: Response, next: NextFunction) => {
         )
         .get(keyRow.organization_id) as AuthenticatedUser | undefined;
       if (orgServiceUser) {
+        ensurePlatformAdminAccess(orgServiceUser);
         req.user = orgServiceUser;
         next();
         return;
@@ -1136,6 +1287,7 @@ const auth = (req: AuthedRequest, res: Response, next: NextFunction) => {
         .prepare("SELECT id, organization_id, email, role FROM users WHERE id = ?")
         .get(claims.sub) as AuthenticatedUser | undefined;
       if (user) {
+        ensurePlatformAdminAccess(user);
         req.user = user;
         next();
         return;
@@ -1160,6 +1312,7 @@ const auth = (req: AuthedRequest, res: Response, next: NextFunction) => {
         .prepare("SELECT id, organization_id, email, role FROM users WHERE id = ?")
         .get(sessionRow.user_id) as AuthenticatedUser | undefined;
       if (user) {
+        ensurePlatformAdminAccess(user);
         req.user = user;
         next();
         return;
@@ -1451,8 +1604,42 @@ function isTransientUpstreamError(err: unknown): boolean {
   if ((err as Error)?.name === "TimeoutError" || (err as Error)?.name === "AbortError") {
     return true;
   }
-  return /high demand|temporarily unavailable|try again later|ECONNRESET|ETIMEDOUT|fetch failed|overloaded|timed out|aborted/i.test(
+  return /high demand|temporarily unavailable|try again later|ECONNRESET|ETIMEDOUT|fetch failed|overloaded|timed out|aborted|empty response|EMPTY_GEMINI_RESPONSE/i.test(
     cleanMessage
+  );
+}
+
+function extractGeminiResponseText(result: {
+  text?: string;
+  candidates?: Array<{
+    content?: {
+      parts?: Array<{ text?: string; thought?: boolean }>;
+    };
+  }>;
+}): string {
+  const direct = (result.text || "").trim();
+  if (direct) return direct;
+  const parts = result.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return "";
+  return parts
+    .filter((p) => p.thought !== true && typeof p.text === "string")
+    .map((p) => String(p.text))
+    .join("")
+    .trim();
+}
+
+function buildGeminiCandidateModels(model?: string): string[] {
+  const resolvedModel = model?.trim() || "gemini-4-hydrogen";
+  return Array.from(
+    new Set([
+      resolvedModel,
+      "gemini-4-hydrogen",
+      "gemini-3.5-flash-lite",
+      "gemini-3.1-flash-lite-preview",
+      "gemini-flash-lite-latest",
+      "gemini-3.1-flash-lite",
+      "gemini-3-flash-preview",
+    ])
   );
 }
 
@@ -1546,43 +1733,43 @@ async function generate({
   organizationId?: string;
 }): Promise<string> {
   if (!providerReady(provider, organizationId)) {
-    throw new Error(`Provider ${provider} is not configured on the server`);
+    const err = new Error(`Provider ${provider} is not configured on the server`) as Error & {
+      statusCode?: number;
+    };
+    err.statusCode = 400;
+    throw err;
   }
 
   let output = "";
+  const cleanHistory = history.filter((m) => typeof m.content === "string" && m.content.trim().length > 0);
 
   if (provider === "gemini") {
     const ai = getGeminiClient();
     const contents = [
-      ...history.map((m) => ({
+      ...cleanHistory.map((m) => ({
         role: m.role === "assistant" ? "model" : "user",
-        parts: [{ text: m.content }],
+        parts: [{ text: m.content.trim() }],
       })),
       { role: "user", parts: [{ text: prompt }] },
     ];
-    const resolvedModel = model?.trim() || "gemini-4-hydrogen";
-    const candidates =
-      resolvedModel === "gemini-4-hydrogen"
-        ? [
-            "gemini-4-hydrogen",
-            "gemini-3.1-flash-lite-preview",
-            "gemini-flash-lite-latest",
-            "gemini-3.1-flash-lite",
-            "gemini-3-flash-preview",
-          ]
-        : [resolvedModel];
+    const candidates = buildGeminiCandidateModels(model);
 
-    const result = await withGeminiRetry(candidates, (candidateModel, abortSignal) =>
-      ai.models.generateContent({
+    output = await withGeminiRetry(candidates, async (candidateModel, abortSignal) => {
+      const result = await ai.models.generateContent({
         model: candidateModel,
         contents,
         config: {
           abortSignal,
           ...(systemInstruction ? { systemInstruction } : {}),
         },
-      })
-    );
-    output = result.text || "";
+      });
+      const text = extractGeminiResponseText(result);
+      if (!text) {
+        const finishReason = result.candidates?.[0]?.finishReason || "EMPTY";
+        throw new Error(`EMPTY_GEMINI_RESPONSE (${finishReason})`);
+      }
+      return text;
+    });
   } else if (provider === "openai") {
     const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
     const messages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
@@ -1669,10 +1856,15 @@ async function generateStream({
   onChunk: (delta: string) => void;
 }): Promise<string> {
   if (!providerReady(provider, organizationId)) {
-    throw new Error(`Provider ${provider} is not configured on the server`);
+    const err = new Error(`Provider ${provider} is not configured on the server`) as Error & {
+      statusCode?: number;
+    };
+    err.statusCode = 400;
+    throw err;
   }
 
   let output = "";
+  const cleanHistory = history.filter((m) => typeof m.content === "string" && m.content.trim().length > 0);
 
   if (provider === "gemini") {
     const ai = getGeminiClient();
@@ -1681,45 +1873,62 @@ async function generateStream({
     > = [{ text: prompt }, ...inlineParts];
 
     const contents = [
-      ...history.map((m) => ({
+      ...cleanHistory.map((m) => ({
         role: m.role === "assistant" ? "model" : "user",
-        parts: [{ text: m.content }],
+        parts: [{ text: m.content.trim() }],
       })),
       { role: "user", parts: userParts },
     ];
-    const resolvedModel = model?.trim() || "gemini-4-hydrogen";
-    const candidates =
-      resolvedModel === "gemini-4-hydrogen"
-        ? [
-            "gemini-4-hydrogen",
-            "gemini-3.1-flash-lite-preview",
-            "gemini-flash-lite-latest",
-            "gemini-3.1-flash-lite",
-            "gemini-3-flash-preview",
-          ]
-        : [resolvedModel];
+    const candidates = buildGeminiCandidateModels(model);
 
-    await withGeminiRetry(
-      candidates,
-      async (candidateModel, abortSignal) => {
-        const stream = await ai.models.generateContentStream({
-          model: candidateModel,
-          contents,
-          config: {
-            abortSignal,
-            ...(systemInstruction ? { systemInstruction } : {}),
-          },
-        });
-        for await (const chunk of stream) {
-          const piece = chunk.text || "";
-          if (piece) {
-            output += piece;
-            onChunk(piece);
+    try {
+      await withGeminiRetry(
+        candidates,
+        async (candidateModel, abortSignal) => {
+          let attemptText = "";
+          const stream = await ai.models.generateContentStream({
+            model: candidateModel,
+            contents,
+            config: {
+              abortSignal,
+              ...(systemInstruction ? { systemInstruction } : {}),
+            },
+          });
+          for await (const chunk of stream) {
+            const piece = extractGeminiResponseText(chunk);
+            if (piece) {
+              attemptText += piece;
+              output += piece;
+              onChunk(piece);
+            }
           }
+          if (!attemptText.trim()) {
+            throw new Error("EMPTY_GEMINI_RESPONSE");
+          }
+        },
+        () => output.length === 0
+      );
+    } catch (streamErr) {
+      if (output.trim()) {
+        return output;
+      }
+      // If streaming yielded zero text across candidates, try one non-streaming generateContent pass
+      if (inlineParts.length === 0) {
+        output = await generate({
+          provider: "gemini",
+          model,
+          prompt,
+          history: cleanHistory,
+          systemInstruction,
+          organizationId,
+        });
+        if (output.trim()) {
+          onChunk(output);
+          return output;
         }
-      },
-      () => output.length === 0
-    );
+      }
+      throw streamErr;
+    }
   } else if (provider === "openai") {
     const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
     const messages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
@@ -1788,6 +1997,7 @@ const chatSchema = z.object({
   provider: z.enum(["gemini", "openai", "anthropic", "ollama"]).default("gemini"),
   model: z.string().max(120).optional(),
   conversationId: z.string().uuid().optional(),
+  documentIds: z.array(z.string().uuid()).max(6).optional().default([]),
   voiceMode: z.boolean().optional(),
   workspaceContext: workspaceContextSchema,
 });
@@ -1839,13 +2049,14 @@ app.post(
     const userId = uid();
     const organizationId = uid();
     const normalizedEmail = data.email.trim().toLowerCase();
+    const initialPlan = isPlatformAdminEmail(normalizedEmail) ? "core-enterprise" : data.plan;
     const passwordHash = await bcrypt.hash(data.password, 12);
 
     const create = db.transaction(() => {
       db.prepare("INSERT INTO organizations (id, name, plan, created_at) VALUES (?, ?, ?, ?)").run(
         organizationId,
         data.organization.trim(),
-        data.plan,
+        initialPlan,
         now()
       );
       db.prepare("INSERT INTO users VALUES (?, ?, ?, ?, 'owner', ?)").run(
@@ -1867,6 +2078,14 @@ app.post(
       throw e;
     }
 
+    const registeredUser: AuthenticatedUser = {
+      id: userId,
+      organization_id: organizationId,
+      email: normalizedEmail,
+      role: "owner",
+    };
+    ensurePlatformAdminAccess(registeredUser);
+
     audit(organizationId, userId, "account.registered");
     issuePersistentSession(req, res, userId, organizationId);
     const token = jwt.sign({ sub: userId }, jwtSecret, {
@@ -1875,8 +2094,8 @@ app.post(
     });
     res.status(201).json({
       token,
-      user: { id: userId, email: normalizedEmail, role: "owner" },
-      organization: { id: organizationId, name: data.organization.trim(), plan: data.plan },
+      user: { id: userId, email: normalizedEmail, role: registeredUser.role },
+      organization: { id: organizationId, name: data.organization.trim(), plan: initialPlan },
     });
   })
 );
@@ -1900,6 +2119,8 @@ app.post(
       res.status(401).json({ error: "Invalid email or password" });
       return;
     }
+
+    ensurePlatformAdminAccess(user);
 
     const org = db
       .prepare("SELECT id, name, plan FROM organizations WHERE id = ?")
@@ -1999,7 +2220,7 @@ app.post(
     }
 
     let user = db
-      .prepare("SELECT id, organization_id, email, role FROM users WHERE email = ?")
+      .prepare("SELECT id, organization_id, email, role FROM users WHERE LOWER(email) = ?")
       .get(normalizedEmail) as AuthenticatedUser | undefined;
 
     if (!user) {
@@ -2010,7 +2231,9 @@ app.post(
         (typeof decoded.name === "string" && decoded.name.trim()) ||
         normalizedEmail.split("@")[0] ||
         "ARTEX Workspace";
-      const chosenPlan = data.plan || "free";
+      const chosenPlan = isPlatformAdminEmail(normalizedEmail)
+        ? "core-enterprise"
+        : data.plan || "free";
       const randomPasswordHash = await bcrypt.hash(crypto.randomBytes(32).toString("hex"), 10);
 
       const createTx = db.transaction(() => {
@@ -2054,6 +2277,8 @@ app.post(
         firebaseUid: decoded.uid,
       });
     }
+
+    ensurePlatformAdminAccess(user);
 
     const org = db
       .prepare("SELECT id, name, plan FROM organizations WHERE id = ?")
@@ -2154,6 +2379,34 @@ app.post(
       conversation = { id: conversationId };
     }
 
+    const attachedDocs: StoredDocumentRow[] = [];
+    for (const docId of data.documentIds) {
+      const docRow = db
+        .prepare(
+          "SELECT id, filename, mime_type, size_bytes, text_content, base64_data, created_at FROM documents WHERE id = ? AND organization_id = ? AND user_id = ?"
+        )
+        .get(docId, orgId(req), req.user!.id) as StoredDocumentRow | undefined;
+      if (docRow) {
+        attachedDocs.push(docRow);
+        db.prepare(
+          "UPDATE documents SET conversation_id = COALESCE(conversation_id, ?) WHERE id = ?"
+        ).run(conversation.id, docRow.id);
+      }
+    }
+
+    const docContextText =
+      attachedDocs.length > 0
+        ? `\n\n[Attached Workspace Documents]\n${attachedDocs
+            .map((d) => {
+              const snippet = d.text_content
+                ? d.text_content.slice(0, 12_000)
+                : `(binary attachment: ${d.mime_type}, ${d.size_bytes} bytes)`;
+              return `--- ${d.filename} ---\n${snippet}`;
+            })
+            .join("\n\n")}`
+        : "";
+    const effectivePrompt = docContextText ? `${data.prompt}${docContextText}` : data.prompt;
+
     const history = (
       db
         .prepare(
@@ -2168,6 +2421,10 @@ app.post(
     let actions: WorkspaceAction[] = [];
 
     if (provider === "gemini") {
+      const currentOrgId = orgId(req);
+      const hasBusinessHubAccess =
+        isPlatformAdminEmail(req.user?.email) ||
+        resolveOrgEntitlements(currentOrgId).unlockedFeatures.includes("business-hub");
       const result = await runGeminiWorkspaceAgentTurn({
         ai: getGeminiClient(),
         withGeminiRetry: (candidates, fn) =>
@@ -2178,12 +2435,14 @@ app.post(
             data.voiceMode ? 7_500 : 15_000
           ),
         db,
-        organizationId: orgId(req),
+        organizationId: currentOrgId,
         userId: req.user!.id,
         userRole: req.user!.role,
+        hasBusinessHubAccess,
+        resolveGhlTokenFn: resolveActiveGhlToken,
         model,
         voiceMode: data.voiceMode,
-        prompt: data.prompt,
+        prompt: effectivePrompt,
         history,
         clientContext: data.workspaceContext as WorkspaceClientContext | undefined,
         runTaskFn: runTask,
@@ -2205,7 +2464,7 @@ app.post(
       answer = await generate({
         provider,
         model,
-        prompt: data.prompt,
+        prompt: effectivePrompt,
         history,
         systemInstruction: workspaceSnapshot,
         organizationId: orgId(req),
@@ -2213,8 +2472,12 @@ app.post(
     }
 
     const insert = db.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const savedPrompt =
+      attachedDocs.length > 0
+        ? `${data.prompt}\n[Attached: ${attachedDocs.map((d) => d.filename).join(", ")}]`
+        : data.prompt;
     const save = db.transaction(() => {
-      insert.run(uid(), conversation!.id, "user", data.prompt, provider, model, now());
+      insert.run(uid(), conversation!.id, "user", savedPrompt, provider, model, now());
       insert.run(uid(), conversation!.id, "assistant", answer, provider, model, now());
       db.prepare("INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
         uid(),
@@ -2222,7 +2485,7 @@ app.post(
         req.user!.id,
         provider,
         model,
-        data.prompt.length,
+        effectivePrompt.length,
         answer.length,
         now()
       );
@@ -2247,7 +2510,8 @@ app.get("/api/v1/conversations", auth, (req: AuthedRequest, res) => {
               (SELECT substr(content, 1, 120) FROM messages m WHERE m.conversation_id = c.id ORDER BY created_at DESC LIMIT 1) AS last_message_preview
        FROM conversations c
        WHERE c.organization_id = ? AND c.user_id = ?
-       ORDER BY c.created_at DESC LIMIT 100`
+       ORDER BY COALESCE((SELECT MAX(created_at) FROM messages m WHERE m.conversation_id = c.id), c.created_at) DESC
+       LIMIT 200`
     )
     .all(orgId(req), req.user!.id);
   res.json(rows);
@@ -2986,6 +3250,33 @@ app.get("/api/v1/documents", auth, (req: AuthedRequest, res) => {
   );
 });
 
+app.get("/api/v1/documents/:id/download", auth, (req: AuthedRequest, res) => {
+  const docRow = db
+    .prepare(
+      "SELECT filename, mime_type, text_content, base64_data FROM documents WHERE id = ? AND organization_id = ? AND user_id = ?"
+    )
+    .get(req.params.id, orgId(req), req.user!.id) as
+    | {
+        filename: string;
+        mime_type: string;
+        text_content: string | null;
+        base64_data: string | null;
+      }
+    | undefined;
+  if (!docRow) {
+    res.status(404).json({ error: "Document not found" });
+    return;
+  }
+  const safeName = path.basename(docRow.filename || "document.txt").replace(/[^\w.\- ()]/g, "_");
+  res.setHeader("Content-Type", docRow.mime_type || "application/octet-stream");
+  res.setHeader("Content-Disposition", `attachment; filename="${safeName}"`);
+  if (docRow.base64_data) {
+    res.send(Buffer.from(docRow.base64_data, "base64"));
+    return;
+  }
+  res.send(Buffer.from(docRow.text_content || "", "utf8"));
+});
+
 app.delete("/api/v1/documents/:id", auth, (req: AuthedRequest, res) => {
   const result = db
     .prepare("DELETE FROM documents WHERE id = ? AND organization_id = ? AND user_id = ?")
@@ -3110,7 +3401,8 @@ app.post(
       : [];
 
     const entSummary = resolveOrgEntitlements(org);
-    if (data.pluginIds.length > 0) {
+    const isAdminBypass = isPlatformAdminEmail(req.user?.email);
+    if (!isAdminBypass && data.pluginIds.length > 0) {
       const lockedPlugins = data.pluginIds.filter(
         (pid) => !entSummary.unlockedPlugins.includes(pid)
       );
@@ -3127,7 +3419,7 @@ app.post(
         });
         return;
       }
-    } else if (data.pipelineId !== "auto-adaptive" && !entSummary.unlockedFeatures.includes("live-work-plugins")) {
+    } else if (!isAdminBypass && data.pipelineId !== "auto-adaptive" && !entSummary.unlockedFeatures.includes("live-work-plugins")) {
       res.status(402).json({
         error: "Price Wall: Unlock Live Work Security Pipelines ($49/mo) or a Starter/Essentials plan to run structured pipelines.",
         code: "PAYMENT_REQUIRED",
@@ -3298,6 +3590,9 @@ app.post(
 
         let stageText = "";
         if (provider === "gemini" && idx === 0) {
+          const hasBusinessHubAccess =
+            isPlatformAdminEmail(req.user?.email) ||
+            resolveOrgEntitlements(org).unlockedFeatures.includes("business-hub");
           const toolTurn = await runGeminiWorkspaceAgentTurn({
             ai: getGeminiClient(),
             withGeminiRetry: (candidates, fn) =>
@@ -3311,6 +3606,8 @@ app.post(
             organizationId: org,
             userId,
             userRole: req.user!.role,
+            hasBusinessHubAccess,
+            resolveGhlTokenFn: resolveActiveGhlToken,
             model,
             voiceMode: data.voiceMode,
             prompt: stagePrompt,
@@ -3506,13 +3803,19 @@ app.post(
       })
       .parse(req.body);
 
+    const decodedAudioBytes = Buffer.from(data.base64Audio, "base64").byteLength;
+    if (decodedAudioBytes < 900) {
+      res.status(422).json({ error: "No speech detected in audio recording" });
+      return;
+    }
+
     const mimeType = normalizeAudioMimeType(data.mimeType);
     const ai = getGeminiClient();
 
     const promptInstruction =
       data.locale === "he"
-        ? "Transcribe the spoken audio accurately in its original language (Hebrew or English). Output only the clean spoken transcript with proper punctuation, no commentary."
-        : "Transcribe the spoken audio accurately in its original language (English or Hebrew). Output only the clean spoken transcript with proper punctuation, no commentary.";
+        ? 'Transcribe ONLY clear human speech in its original language (Hebrew or English). Output strictly [NO_SPEECH] if the audio contains only clicks, pops, taps, breathing, static, room noise, silence, or unintelligible sounds. NEVER guess or output conversational replies like "Understood", "Okay", "Yes", or "Thank you" unless clearly spoken.'
+        : 'Transcribe ONLY clear human speech in its original language (English or Hebrew). Output strictly [NO_SPEECH] if the audio contains only clicks, pops, taps, breathing, static, room noise, silence, or unintelligible sounds. NEVER guess or output conversational replies like "Understood", "Okay", "Yes", or "Thank you" unless clearly spoken.';
 
     let usedTranscribeModel = "gemini-3.1-flash-lite-preview";
     const response = await withGeminiRetry(
@@ -3540,6 +3843,7 @@ app.post(
           },
           config: {
             abortSignal,
+            temperature: 0,
           },
         });
       },
@@ -3547,11 +3851,29 @@ app.post(
       12_000
     );
 
-    const transcript = (response.text || "").trim();
-    if (!transcript) {
+    const rawTranscript = (response.text || "").trim();
+    const cleanedTranscript = rawTranscript
+      .replace(/\[NO_SPEECH\]/gi, " ")
+      .replace(/[\[(][^\])]{1,40}[\])]/g, " ")
+      .replace(/\*[^*]{1,40}\*/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    const isClickNoiseWord =
+      /^(click|clicking|tap|tapping|pop|static|silence|inaudible|noise|no[\s_-]*speech|blank[\s_-]*audio)[.!?,;:\s]*$/i.test(
+        cleanedTranscript
+      );
+
+    if (
+      !cleanedTranscript ||
+      !/[\p{L}\p{N}]/u.test(cleanedTranscript) ||
+      isClickNoiseWord
+    ) {
       res.status(422).json({ error: "No speech detected in audio recording" });
       return;
     }
+
+    const transcript = cleanedTranscript;
 
     db.prepare("INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
       uid(),
@@ -3713,13 +4035,19 @@ app.post(
       const retryAfterMs = isQuota
         ? (err as { retryAfterMs?: number })?.retryAfterMs || DEFAULT_QUOTA_COOLDOWN_MS
         : 60_000;
+      const isTtsPromptRejection =
+        parsed.statusCode === 400 &&
+        /only be used for tts|tried to generate text|modality|voice/i.test(parsed.cleanMessage);
       if (
         isQuota ||
+        isTtsPromptRejection ||
         parsed.statusCode >= 500 ||
         parsed.statusCode === 404 ||
         /aborted|timed out/i.test(parsed.cleanMessage)
       ) {
-        ttsQuotaBlockedUntil = Date.now() + Math.min(retryAfterMs, MAX_QUOTA_COOLDOWN_MS);
+        if (!isTtsPromptRejection) {
+          ttsQuotaBlockedUntil = Date.now() + Math.min(retryAfterMs, MAX_QUOTA_COOLDOWN_MS);
+        }
         if (Date.now() - lastTtsQuotaWarnAt > 300_000) {
           lastTtsQuotaWarnAt = Date.now();
           console.warn(
@@ -3739,7 +4067,7 @@ app.post(
           voiceName: data.voiceName,
           fallback: "browser",
           reason: isQuota ? "tts_quota_exhausted" : "tts_unavailable",
-          retryAfterMs,
+          retryAfterMs: isTtsPromptRejection ? 5_000 : retryAfterMs,
         });
         return;
       }
@@ -4277,7 +4605,7 @@ app.patch("/api/v1/admin/plan", auth, owner, (req: AuthedRequest, res) => {
       if (ent.itemId === "enterprise") entitledPlans.add("core-enterprise");
     }
   }
-  if (!entitledPlans.has(data.plan)) {
+  if (!isPlatformAdminEmail(req.user?.email) && !entitledPlans.has(data.plan)) {
     res.status(402).json({
       error: `Price Wall: Complete checkout before activating ${data.plan.toUpperCase()}.`,
       code: "PAYMENT_REQUIRED",
@@ -4382,7 +4710,11 @@ app.get("/api/v1/workspace/backup/export", auth, (req: AuthedRequest, res) => {
 
   const convRows = db
     .prepare(
-      "SELECT id, title, created_at FROM conversations WHERE organization_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 100"
+      `SELECT c.id, c.title, c.created_at
+       FROM conversations c
+       WHERE c.organization_id = ? AND c.user_id = ?
+       ORDER BY COALESCE((SELECT MAX(created_at) FROM messages m WHERE m.conversation_id = c.id), c.created_at) DESC
+       LIMIT 200`
     )
     .all(org, userId) as Array<{
     id: string;
@@ -4391,7 +4723,7 @@ app.get("/api/v1/workspace/backup/export", auth, (req: AuthedRequest, res) => {
   }>;
 
   const msgStmt = db.prepare(
-    "SELECT id, conversation_id, role, content, provider, model, created_at FROM messages WHERE conversation_id = ? ORDER BY created_at ASC LIMIT 200"
+    "SELECT id, conversation_id, role, content, provider, model, created_at FROM messages WHERE conversation_id = ? ORDER BY created_at ASC LIMIT 500"
   );
 
   const conversations = convRows.map((c) => {
@@ -4422,7 +4754,7 @@ app.get("/api/v1/workspace/backup/export", auth, (req: AuthedRequest, res) => {
 
   const docRows = db
     .prepare(
-      "SELECT id, conversation_id, filename, mime_type, size_bytes, COALESCE(text_content, '') AS text_content, created_at FROM documents WHERE organization_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 100"
+      "SELECT id, conversation_id, filename, mime_type, size_bytes, COALESCE(text_content, '') AS text_content, COALESCE(base64_data, '') AS base64_data, created_at FROM documents WHERE organization_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 200"
     )
     .all(org, userId) as Array<{
     id: string;
@@ -4431,6 +4763,7 @@ app.get("/api/v1/workspace/backup/export", auth, (req: AuthedRequest, res) => {
     mime_type: string;
     size_bytes: number;
     text_content: string;
+    base64_data: string;
     created_at: string;
   }>;
 
@@ -4566,6 +4899,7 @@ app.get("/api/v1/workspace/backup/export", auth, (req: AuthedRequest, res) => {
       mimeType: d.mime_type,
       sizeBytes: d.size_bytes,
       textContent: d.text_content,
+      base64Data: d.base64_data && d.base64_data.length <= 450_000 ? d.base64_data : "",
       createdAt: d.created_at,
     })),
     engagements: engagementRows.map((e) => ({
@@ -4772,11 +5106,11 @@ app.post("/api/v1/workspace/backup/restore", auth, (req: AuthedRequest, res) => 
                 createdAt: z.string().max(64).optional(),
               })
             )
-            .max(200)
+            .max(500)
             .default([]),
         })
       )
-      .max(100)
+      .max(200)
       .default([]),
     documents: z
       .array(
@@ -4787,10 +5121,11 @@ app.post("/api/v1/workspace/backup/restore", auth, (req: AuthedRequest, res) => 
           mimeType: z.string().min(1).max(120).default("text/plain"),
           sizeBytes: z.number().int().min(0).max(52_428_800).default(0),
           textContent: z.string().max(1_500_000).default(""),
+          base64Data: z.string().max(7_500_000).optional().default(""),
           createdAt: z.string().max(64).optional(),
         })
       )
-      .max(100)
+      .max(200)
       .default([]),
     engagements: z
       .array(
@@ -5149,7 +5484,7 @@ app.post("/api/v1/workspace/backup/restore", auth, (req: AuthedRequest, res) => 
       const resolvedConvId =
         d.conversationId && validConvIds.has(d.conversationId) ? d.conversationId : null;
       db.prepare(
-        "INSERT INTO documents (id, organization_id, user_id, conversation_id, filename, mime_type, size_bytes, text_content, base64_data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)"
+        "INSERT INTO documents (id, organization_id, user_id, conversation_id, filename, mime_type, size_bytes, text_content, base64_data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
       ).run(
         d.id,
         org,
@@ -5159,6 +5494,7 @@ app.post("/api/v1/workspace/backup/restore", auth, (req: AuthedRequest, res) => 
         d.mimeType,
         d.sizeBytes,
         d.textContent || null,
+        d.base64Data || null,
         d.createdAt || fallbackNow
       );
       restored.documents++;
@@ -5523,6 +5859,19 @@ async function resolveActiveGhlToken(org: string): Promise<{
   throw err;
 }
 
+async function tryResolveExternalGhlToken(org: string): Promise<{
+  token: string;
+  locationId: string;
+  authMode: "pit" | "oauth";
+} | null> {
+  const row = getGhlIntegrationRow(org);
+  const locationId = (row?.location_id || "").trim();
+  if (!row || !locationId || (!row.pit_token && !row.oauth_access_token)) {
+    return null;
+  }
+  return resolveActiveGhlToken(org);
+}
+
 function buildMaskedGhlConfigPayload(req: Request, org: string) {
   const row = getGhlIntegrationRow(org);
   const baseUrl = resolveBaseAppUrl(req);
@@ -5554,13 +5903,19 @@ function buildMaskedGhlConfigPayload(req: Request, org: string) {
   }>;
 
   const hasToken = Boolean(row?.pit_token || row?.oauth_access_token);
+  const externalConfigured = Boolean(hasToken && row?.location_id);
   const effectiveAuthMode = row?.auth_mode === "oauth" ? "oauth" : "pit";
 
   return {
-    configured: Boolean(hasToken && row?.location_id),
+    configured: true,
+    externalConfigured,
+    mode: externalConfigured ? "external" : "local",
+    localPrototypeActive: true,
     authMode: effectiveAuthMode,
-    locationId: row?.location_id || "",
-    locationName: row?.location_name || "",
+    locationId: row?.location_id || "local-ghl-prototype",
+    locationName:
+      row?.location_name ||
+      (externalConfigured ? row?.location_id || "External GHL Location" : "Local GoHighLevel Prototype"),
     hasPitToken: Boolean(row?.pit_token),
     pitTokenPreview: maskSecret(row?.pit_token),
     hasOAuthToken: Boolean(row?.oauth_access_token),
@@ -5572,8 +5927,16 @@ function buildMaskedGhlConfigPayload(req: Request, org: string) {
     webhookUrl: `${baseUrl}/api/v1/ghl/webhook/${encodeURIComponent(org)}`,
     oauthCallbackUrl: `${baseUrl}/api/v1/ghl/oauth/callback`,
     lastTestedAt: row?.last_tested_at || null,
-    lastTestStatus: row?.last_test_status || "unconfigured",
-    lastTestMessage: row?.last_test_message || "",
+    lastTestStatus: externalConfigured
+      ? row?.last_test_status || "unconfigured"
+      : row?.last_test_status && row.last_test_status !== "unconfigured"
+      ? row.last_test_status
+      : "local_active",
+    lastTestMessage:
+      row?.last_test_message ||
+      (externalConfigured
+        ? ""
+        : "Open-source local GoHighLevel prototype engine active in SQLite (zero API keys required)."),
     checklist: checklistMap,
     recentWebhooks: webhooks.map((w) => ({
       id: w.id,
@@ -5691,7 +6054,37 @@ app.post(
   owner,
   asyncRoute(async (req: AuthedRequest, res) => {
     const org = orgId(req);
-    const { token, locationId } = await resolveActiveGhlToken(org);
+    const external = await tryResolveExternalGhlToken(org);
+    if (!external) {
+      const pipelines = ensureDefaultLocalGhlPipeline(db, org, uid, now);
+      const calendars = ensureDefaultLocalCalendars(db, org, uid, now);
+      const ts = now();
+      db.prepare(
+        `INSERT INTO ghl_integrations (
+           organization_id, auth_mode, location_id, location_name,
+           last_tested_at, last_test_status, last_test_message, updated_at
+         ) VALUES (?, 'pit', 'local-ghl-prototype', 'Local GoHighLevel Prototype', ?, 'local_active', ?, ?)
+         ON CONFLICT(organization_id) DO UPDATE SET
+           last_tested_at = excluded.last_tested_at,
+           last_test_status = 'local_active',
+           last_test_message = excluded.last_test_message,
+           updated_at = excluded.updated_at`
+      ).run(
+        org,
+        ts,
+        `Local GoHighLevel prototype engine verified (${pipelines.length} pipeline(s), ${calendars.length} calendar(s), zero API keys required).`,
+        ts
+      );
+      res.json({
+        ok: true,
+        mode: "local",
+        locationName: "Local GoHighLevel Prototype",
+        config: buildMaskedGhlConfigPayload(req, org),
+      });
+      return;
+    }
+
+    const { token, locationId } = external;
     try {
       const result = await fetchGhlLocation(token, locationId);
       const locObj = (result.location || result) as Record<string, unknown>;
@@ -5705,6 +6098,7 @@ app.post(
       audit(org, req.user!.id, "ghl.connection_tested", { status: "connected", locationId });
       res.json({
         ok: true,
+        mode: "external",
         locationName: locName,
         config: buildMaskedGhlConfigPayload(req, org),
       });
@@ -5884,16 +6278,22 @@ app.get(
   auth,
   asyncRoute(async (req: AuthedRequest, res) => {
     const org = orgId(req);
-    const { token, locationId } = await resolveActiveGhlToken(org);
     const q = typeof req.query.q === "string" ? req.query.q : undefined;
-    const data = await listGhlContacts(token, locationId, q, 25);
-    res.json({ contacts: data.contacts || [], meta: data.meta || {} });
+    const external = await tryResolveExternalGhlToken(org);
+    if (external) {
+      const data = await listGhlContacts(external.token, external.locationId, q, 25);
+      res.json({ contacts: data.contacts || [], meta: data.meta || {}, mode: "external" });
+      return;
+    }
+    const contacts = listLocalGhlContacts(db, org, q, 50);
+    res.json({ contacts, meta: { total: contacts.length }, mode: "local" });
   })
 );
 
 app.post(
   "/api/v1/ghl/contacts",
   auth,
+  requireFeatureEntitlement("business-hub"),
   asyncRoute(async (req: AuthedRequest, res) => {
     const payload = z
       .object({
@@ -5904,15 +6304,21 @@ app.post(
         companyName: z.string().max(160).optional(),
         tags: z.array(z.string().max(60)).max(10).optional(),
       })
-      .refine((v) => Boolean(v.firstName || v.email || v.phone), {
+      .refine((v) => Boolean(v.firstName || v.lastName || v.email || v.phone), {
         message: "Provide at least a name, email, or phone number",
       })
       .parse(req.body);
     const org = orgId(req);
-    const { token, locationId } = await resolveActiveGhlToken(org);
-    const created = await createGhlContact(token, locationId, payload);
-    audit(org, req.user!.id, "ghl.contact_created", { email: payload.email || "" });
-    res.status(201).json(created);
+    const external = await tryResolveExternalGhlToken(org);
+    if (external) {
+      const created = await createGhlContact(external.token, external.locationId, payload);
+      audit(org, req.user!.id, "ghl.contact_created", { email: payload.email || "", mode: "external" });
+      res.status(201).json({ ...created, mode: "external" });
+      return;
+    }
+    const localContact = createLocalGhlContact(db, org, req.user!.id, payload, uid, now);
+    audit(org, req.user!.id, "ghl.contact_created", { email: payload.email || "", mode: "local" });
+    res.status(201).json({ contact: localContact, mode: "local" });
   })
 );
 
@@ -5921,9 +6327,14 @@ app.get(
   auth,
   asyncRoute(async (req: AuthedRequest, res) => {
     const org = orgId(req);
-    const { token, locationId } = await resolveActiveGhlToken(org);
-    const data = await listGhlPipelines(token, locationId);
-    res.json({ pipelines: data.pipelines || [] });
+    const external = await tryResolveExternalGhlToken(org);
+    if (external) {
+      const data = await listGhlPipelines(external.token, external.locationId);
+      res.json({ pipelines: data.pipelines || [], mode: "external" });
+      return;
+    }
+    const pipelines = ensureDefaultLocalGhlPipeline(db, org, uid, now);
+    res.json({ pipelines, mode: "local" });
   })
 );
 
@@ -5932,33 +6343,53 @@ app.get(
   auth,
   asyncRoute(async (req: AuthedRequest, res) => {
     const org = orgId(req);
-    const { token, locationId } = await resolveActiveGhlToken(org);
     const q = typeof req.query.q === "string" ? req.query.q : undefined;
     const pipelineId = typeof req.query.pipelineId === "string" ? req.query.pipelineId : undefined;
-    const data = await searchGhlOpportunities(token, locationId, { query: q, pipelineId, limit: 25 });
-    res.json({ opportunities: data.opportunities || [], meta: data.meta || {} });
+    const external = await tryResolveExternalGhlToken(org);
+    if (external) {
+      const data = await searchGhlOpportunities(external.token, external.locationId, { query: q, pipelineId, limit: 25 });
+      res.json({ opportunities: data.opportunities || [], meta: data.meta || {}, mode: "external" });
+      return;
+    }
+    ensureDefaultLocalGhlPipeline(db, org, uid, now);
+    const opportunities = listLocalGhlOpportunities(db, org, { query: q, pipelineId, limit: 50 });
+    res.json({ opportunities, meta: { total: opportunities.length }, mode: "local" });
   })
 );
 
 app.post(
   "/api/v1/ghl/opportunities",
   auth,
+  requireFeatureEntitlement("business-hub"),
   asyncRoute(async (req: AuthedRequest, res) => {
     const payload = z
       .object({
-        pipelineId: z.string().min(3).max(128),
+        pipelineId: z.string().max(128).optional().default(""),
         pipelineStageId: z.string().max(128).optional(),
-        contactId: z.string().min(3).max(128),
+        contactId: z.string().max(128).optional().default(""),
         name: z.string().min(1).max(180),
         monetaryValue: z.number().min(0).max(100_000_000).optional(),
         status: z.enum(["open", "won", "lost", "abandoned"]).optional(),
       })
       .parse(req.body);
     const org = orgId(req);
-    const { token, locationId } = await resolveActiveGhlToken(org);
-    const created = await createGhlOpportunity(token, locationId, payload);
-    audit(org, req.user!.id, "ghl.opportunity_created", { name: payload.name });
-    res.status(201).json(created);
+    const external = await tryResolveExternalGhlToken(org);
+    if (external && payload.pipelineId && payload.contactId) {
+      const created = await createGhlOpportunity(external.token, external.locationId, {
+        pipelineId: payload.pipelineId,
+        pipelineStageId: payload.pipelineStageId,
+        contactId: payload.contactId,
+        name: payload.name,
+        monetaryValue: payload.monetaryValue,
+        status: payload.status,
+      });
+      audit(org, req.user!.id, "ghl.opportunity_created", { name: payload.name, mode: "external" });
+      res.status(201).json({ ...created, mode: "external" });
+      return;
+    }
+    const opportunity = createLocalGhlOpportunity(db, org, req.user!.id, payload, uid, now);
+    audit(org, req.user!.id, "ghl.opportunity_created", { name: payload.name, mode: "local" });
+    res.status(201).json({ opportunity, mode: "local" });
   })
 );
 
@@ -5967,29 +6398,41 @@ app.get(
   auth,
   asyncRoute(async (req: AuthedRequest, res) => {
     const org = orgId(req);
-    const { token, locationId } = await resolveActiveGhlToken(org);
     const q = typeof req.query.q === "string" ? req.query.q : undefined;
-    const data = await searchGhlConversations(token, locationId, q, 25);
-    res.json({ conversations: data.conversations || [] });
+    const external = await tryResolveExternalGhlToken(org);
+    if (external) {
+      const data = await searchGhlConversations(external.token, external.locationId, q, 25);
+      res.json({ conversations: data.conversations || [], mode: "external" });
+      return;
+    }
+    const conversations = listLocalGhlConversations(db, org, q, 50);
+    res.json({ conversations, mode: "local" });
   })
 );
 
 app.post(
   "/api/v1/ghl/conversations/messages",
   auth,
+  requireFeatureEntitlement("business-hub"),
   asyncRoute(async (req: AuthedRequest, res) => {
     const payload = z
       .object({
         type: z.enum(["Email", "SMS"]).default("Email"),
-        contactId: z.string().min(3).max(128),
+        contactId: z.string().min(1).max(128),
         subject: z.string().max(200).optional(),
         message: z.string().min(1).max(10_000),
       })
       .parse(req.body);
     const org = orgId(req);
-    const { token } = await resolveActiveGhlToken(org);
-    const sent = await sendGhlMessage(token, payload);
-    audit(org, req.user!.id, "ghl.message_sent", { type: payload.type, contactId: payload.contactId });
+    const external = await tryResolveExternalGhlToken(org);
+    if (external) {
+      const sent = await sendGhlMessage(external.token, payload);
+      audit(org, req.user!.id, "ghl.message_sent", { type: payload.type, contactId: payload.contactId, mode: "external" });
+      res.status(201).json({ ...sent, mode: "external" });
+      return;
+    }
+    const sent = sendLocalGhlMessage(db, org, req.user!.id, payload, uid, now);
+    audit(org, req.user!.id, "ghl.message_sent", { type: payload.type, contactId: payload.contactId, mode: "local" });
     res.status(201).json(sent);
   })
 );
@@ -5999,10 +6442,34 @@ app.get(
   auth,
   asyncRoute(async (req: AuthedRequest, res) => {
     const org = orgId(req);
-    const { token, locationId } = await resolveActiveGhlToken(org);
-    const data = await listGhlCalendars(token, locationId);
-    res.json({ calendars: data.calendars || [] });
+    const external = await tryResolveExternalGhlToken(org);
+    if (external) {
+      const data = await listGhlCalendars(external.token, external.locationId);
+      res.json({ calendars: data.calendars || [], mode: "external" });
+      return;
+    }
+    const calendars = ensureDefaultLocalCalendars(db, org, uid, now);
+    res.json({ calendars, mode: "local" });
   })
+);
+
+app.post(
+  "/api/v1/ghl/calendars",
+  auth,
+  requireFeatureEntitlement("business-hub"),
+  (req: AuthedRequest, res) => {
+    const payload = z
+      .object({
+        name: z.string().min(1).max(140),
+        slotDuration: z.number().int().min(5).max(240).optional().default(30),
+        description: z.string().max(400).optional().default(""),
+      })
+      .parse(req.body);
+    const org = orgId(req);
+    const calendar = createLocalCalendar(db, org, payload, uid, now);
+    audit(org, req.user!.id, "ghl.calendar_created", { id: calendar.id, name: calendar.name });
+    res.status(201).json({ calendar, mode: "local" });
+  }
 );
 
 app.get(
@@ -6010,13 +6477,202 @@ app.get(
   auth,
   asyncRoute(async (req: AuthedRequest, res) => {
     const org = orgId(req);
-    const { token, locationId } = await resolveActiveGhlToken(org);
-    const data = await listGhlInvoices(token, locationId, 25);
-    res.json({ invoices: data.invoices || [] });
+    const external = await tryResolveExternalGhlToken(org);
+    if (external) {
+      const data = await listGhlInvoices(external.token, external.locationId, 25);
+      res.json({ invoices: data.invoices || [], mode: "external" });
+      return;
+    }
+    const invoices = listLocalGhlInvoices(db, org, 50);
+    res.json({ invoices, mode: "local" });
   })
 );
 
-app.put("/api/v1/ghl/checklist", auth, (req: AuthedRequest, res) => {
+// Local GoHighLevel Websites & Funnels Builder (Zero API keys; Paygate-only)
+const ghlPageSectionSchema = z.object({
+  title: z.string().max(140),
+  body: z.string().max(600),
+  metric: z.string().max(60).optional(),
+});
+
+const ghlPageCreateSchema = z.object({
+  templateId: z
+    .enum(["security-audit-funnel", "consulting-landing-page", "product-launch-waitlist"])
+    .optional(),
+  name: z.string().min(1).max(140).optional(),
+  slug: z.string().max(64).optional(),
+  pageType: z.enum(["funnel", "website"]).optional(),
+  status: z.enum(["draft", "published"]).optional(),
+  headline: z.string().max(260).optional(),
+  subheadline: z.string().max(800).optional(),
+  ctaLabel: z.string().max(80).optional(),
+  ctaUrl: z.string().max(400).optional(),
+  primaryColor: z.string().max(20).optional(),
+  accentColor: z.string().max(20).optional(),
+  captureLeads: z.boolean().optional(),
+  customHtml: z.string().max(60_000).optional(),
+  sections: z.array(ghlPageSectionSchema).max(8).optional(),
+});
+
+app.get("/api/v1/ghl/pages", auth, (req: AuthedRequest, res) => {
+  const org = orgId(req);
+  const q = typeof req.query.q === "string" ? req.query.q : "";
+  const pageType = typeof req.query.type === "string" ? req.query.type : "all";
+  const pages = listLocalGhlPages(db, org, { q, pageType });
+  res.json({ pages, mode: "local" });
+});
+
+app.post(
+  "/api/v1/ghl/pages",
+  auth,
+  requireFeatureEntitlement("business-hub"),
+  (req: AuthedRequest, res) => {
+    const data = ghlPageCreateSchema.parse(req.body || {});
+    const org = orgId(req);
+    const page = createLocalGhlPage(db, org, data, uid, now);
+    audit(org, req.user!.id, "ghl.page_created", {
+      pageId: page.id,
+      slug: page.slug,
+      pageType: page.pageType,
+      status: page.status,
+    });
+    res.status(201).json({ page, mode: "local" });
+  }
+);
+
+app.put(
+  "/api/v1/ghl/pages/:id",
+  auth,
+  requireFeatureEntitlement("business-hub"),
+  (req: AuthedRequest, res) => {
+    const data = ghlPageCreateSchema.partial().parse(req.body || {});
+    const org = orgId(req);
+    const page = updateLocalGhlPage(db, org, req.params.id, data, now);
+    if (!page) {
+      res.status(404).json({ error: "Page not found" });
+      return;
+    }
+    audit(org, req.user!.id, "ghl.page_updated", {
+      pageId: page.id,
+      slug: page.slug,
+      status: page.status,
+    });
+    res.json({ page, mode: "local" });
+  }
+);
+
+app.delete(
+  "/api/v1/ghl/pages/:id",
+  auth,
+  requireFeatureEntitlement("business-hub"),
+  (req: AuthedRequest, res) => {
+    const org = orgId(req);
+    const removed = deleteLocalGhlPage(db, org, req.params.id);
+    if (!removed) {
+      res.status(404).json({ error: "Page not found" });
+      return;
+    }
+    audit(org, req.user!.id, "ghl.page_deleted", { pageId: req.params.id });
+    res.json({ deleted: true, id: req.params.id });
+  }
+);
+
+app.get("/sites/:slugOrId", (req, res) => {
+  const page = getPublishedLocalSiteBySlugOrId(db, req.params.slugOrId);
+  if (!page) {
+    res
+      .status(404)
+      .type("html")
+      .send(
+        "<!doctype html><html><body style='font-family:sans-serif;padding:48px;text-align:center'><h1>Page Not Found</h1><p>This site is either unpublished or does not exist.</p></body></html>"
+      );
+    return;
+  }
+  recordLocalSiteVisit(db, page.id);
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' https: data:; form-action 'self'; frame-ancestors 'self' https://*.run.app https://*.aistudio.google.com;"
+  );
+  res.type("html").send(page.renderedHtml);
+});
+
+app.post(
+  "/api/v1/public/sites/:pageId/lead",
+  express.urlencoded({ extended: false }),
+  (req, res) => {
+    const page = db
+      .prepare("SELECT * FROM ghl_local_pages WHERE id = ? AND status = 'published'")
+      .get(req.params.pageId) as Record<string, unknown> | undefined;
+    if (!page) {
+      res.status(404).json({ error: "Published page not found" });
+      return;
+    }
+
+    const hydratedPage = getLocalGhlPage(db, String(page.organization_id), String(page.id));
+    if (!hydratedPage) {
+      res.status(404).json({ error: "Page not found" });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const parsed = z
+      .object({
+        firstName: z.string().trim().min(1).max(100),
+        lastName: z.string().trim().max(100).optional().default(""),
+        email: z.string().trim().email().max(200),
+        phone: z.string().trim().max(40).optional().default(""),
+        company: z.string().trim().max(160).optional().default(""),
+        notes: z.string().trim().max(1000).optional().default(""),
+      })
+      .safeParse(body);
+
+    if (!parsed.success) {
+      if (req.accepts("html")) {
+        res
+          .status(400)
+          .type("html")
+          .send(
+            `<!doctype html><html><body style="font-family:sans-serif;padding:48px;max-width:560px;margin:0 auto"><h2>Please provide your name and a valid email address.</h2><p><a href="${escapeHtml(hydratedPage.livePath)}">Return to page</a></p></body></html>`
+          );
+        return;
+      }
+      res.status(400).json({ error: "Valid firstName and email are required" });
+      return;
+    }
+
+    const result = captureLocalSiteLead(db, hydratedPage, parsed.data, uid, now);
+    audit(hydratedPage.organizationId, null, "ghl.site_lead_captured", {
+      pageId: hydratedPage.id,
+      slug: hydratedPage.slug,
+      contactId: result.contact.id,
+      opportunityId: result.opportunity.id,
+    });
+
+    if (!req.is("application/json") && req.accepts("html")) {
+      res.status(201).type("html").send(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>Submission Confirmed</title></head>
+<body style="font-family:Plus Jakarta Sans,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;padding:64px 24px;">
+  <div style="max-width:560px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:36px;">
+    <h1 style="margin:0 0 12px;font-size:26px;">Thank you, ${escapeHtml(parsed.data.firstName)}</h1>
+    <p style="margin:0 0 20px;color:#475569;line-height:1.6;">Your inquiry from <strong>${escapeHtml(hydratedPage.name)}</strong> has been saved directly into GoHighLevel CRM.</p>
+    <a href="${escapeHtml(hydratedPage.livePath)}" style="display:inline-block;padding:10px 18px;border-radius:8px;background:#0f172a;color:#fff;text-decoration:none;font-size:14px;font-weight:600;">Back to ${escapeHtml(hydratedPage.name)}</a>
+  </div>
+</body>
+</html>`);
+      return;
+    }
+
+    res.status(201).json({
+      submitted: true,
+      pageId: hydratedPage.id,
+      contactId: result.contact.id,
+      opportunityId: result.opportunity.id,
+    });
+  }
+);
+
+app.put("/api/v1/ghl/checklist", auth, requireFeatureEntitlement("business-hub"), (req: AuthedRequest, res) => {
   const data = z
     .object({
       key: z.string().min(1).max(80),
@@ -6480,14 +7136,15 @@ async function executeScheduledJobById(
       );
       summary = `Retainer check complete: ${activeSubs.length} active retainer(s), MRR $${mrr.toFixed(2)}, ${unpaidInvoices.count} open invoice(s) totaling $${Number(unpaidInvoices.total || 0).toFixed(2)}.`;
     } else if (actionType === "ghl_health_sync") {
-      const ghlRow = getGhlIntegrationRow(org);
-      if (!ghlRow || (!ghlRow.pit_token && !ghlRow.oauth_access_token) || !ghlRow.location_id) {
-        summary = "GoHighLevel sync skipped: location or token not yet configured.";
+      const external = await tryResolveExternalGhlToken(org);
+      if (!external) {
+        const pipes = ensureDefaultLocalGhlPipeline(db, org, uid, now);
+        const cals = ensureDefaultLocalCalendars(db, org, uid, now);
+        summary = `Local GoHighLevel prototype engine healthy (${pipes.length} pipeline(s), ${cals.length} calendar(s), zero API keys required).`;
       } else {
-        const resolved = await resolveActiveGhlToken(org);
-        const loc = await fetchGhlLocation(resolved.token, resolved.locationId);
+        const loc = await fetchGhlLocation(external.token, external.locationId);
         const locName = String(
-          (loc.location as Record<string, unknown> | undefined)?.name || loc.name || resolved.locationId
+          (loc.location as Record<string, unknown> | undefined)?.name || loc.name || external.locationId
         );
         db.prepare(
           "UPDATE ghl_integrations SET location_name = ?, last_tested_at = ?, last_test_status = 'ok', last_test_message = ?, updated_at = ? WHERE organization_id = ?"
@@ -6914,7 +7571,7 @@ app.get("/api/v1/business/invoices", auth, (req: AuthedRequest, res) => {
   );
 });
 
-app.post("/api/v1/business/invoices", auth, (req: AuthedRequest, res) => {
+app.post("/api/v1/business/invoices", auth, requireFeatureEntitlement("business-hub"), (req: AuthedRequest, res) => {
   const data = z
     .object({
       engagementId: z.string().max(128).optional().default(""),
@@ -7029,6 +7686,7 @@ app.patch("/api/v1/business/invoices/:id", auth, (req: AuthedRequest, res) => {
 app.post(
   "/api/v1/business/invoices/:id/checkout",
   auth,
+  requireFeatureEntitlement("business-hub"),
   asyncRoute(async (req, res) => {
     const org = orgId(req);
     const inv = db
@@ -7039,11 +7697,23 @@ app.post(
       return;
     }
     const secrets = resolveProviderSecrets(getProviderSettingsRow(org));
+    const baseUrl = resolveBaseAppUrl(req);
     if (!secrets.stripeSecretKey) {
-      res.status(400).json({ error: "Configure a Stripe Secret Key in Providers first to generate a live payment link." });
+      const localRef = `local_inv_${String(inv.id).slice(0, 8)}`;
+      const localUrl = `${baseUrl}/?local_invoice=${encodeURIComponent(String(inv.id))}`;
+      db.prepare(
+        "UPDATE business_invoices SET provider = 'artex_local', external_ref = ?, payment_url = ?, status = CASE WHEN status = 'draft' THEN 'sent' ELSE status END, updated_at = ? WHERE id = ? AND organization_id = ?"
+      ).run(localRef, localUrl, now(), inv.id, org);
+
+      res.json({
+        mode: "local",
+        localReady: true,
+        paymentUrl: localUrl,
+        sessionId: localRef,
+        message: "Local invoice checkout link activated (no Stripe API key required).",
+      });
       return;
     }
-    const baseUrl = resolveBaseAppUrl(req);
     const checkout = await createStripeOneTimeCheckout({
       secretKey: secrets.stripeSecretKey,
       title: `${inv.client_name}: ${inv.title}`,
@@ -7059,7 +7729,7 @@ app.post(
       "UPDATE business_invoices SET provider = 'stripe', external_ref = ?, payment_url = ?, status = CASE WHEN status = 'draft' THEN 'sent' ELSE status END, updated_at = ? WHERE id = ? AND organization_id = ?"
     ).run(checkout.sessionId, checkout.url, now(), inv.id, org);
 
-    res.json({ paymentUrl: checkout.url, sessionId: checkout.sessionId });
+    res.json({ mode: "stripe", paymentUrl: checkout.url, sessionId: checkout.sessionId });
   })
 );
 
@@ -7101,7 +7771,7 @@ app.get("/api/v1/business/subscriptions", auth, (req: AuthedRequest, res) => {
   );
 });
 
-app.post("/api/v1/business/subscriptions", auth, (req: AuthedRequest, res) => {
+app.post("/api/v1/business/subscriptions", auth, requireFeatureEntitlement("business-hub"), (req: AuthedRequest, res) => {
   const data = z
     .object({
       engagementId: z.string().max(128).optional().default(""),
@@ -7196,6 +7866,7 @@ app.patch("/api/v1/business/subscriptions/:id", auth, (req: AuthedRequest, res) 
 app.post(
   "/api/v1/business/subscriptions/:id/checkout",
   auth,
+  requireFeatureEntitlement("business-hub"),
   asyncRoute(async (req, res) => {
     const org = orgId(req);
     const sub = db
@@ -7206,8 +7877,21 @@ app.post(
       return;
     }
     const secrets = resolveProviderSecrets(getProviderSettingsRow(org));
+    const baseUrl = resolveBaseAppUrl(req);
     if (!secrets.stripeSecretKey) {
-      res.status(400).json({ error: "Configure a Stripe Secret Key in Providers first to launch recurring checkout." });
+      const localRef = `local_sub_${String(sub.id).slice(0, 8)}`;
+      const localUrl = `${baseUrl}/?local_retainer=${encodeURIComponent(String(sub.id))}`;
+      db.prepare(
+        "UPDATE business_subscriptions SET provider = 'artex_local', external_ref = ?, checkout_url = ?, updated_at = ? WHERE id = ? AND organization_id = ?"
+      ).run(localRef, localUrl, now(), sub.id, org);
+
+      res.json({
+        mode: "local",
+        localReady: true,
+        checkoutUrl: localUrl,
+        sessionId: localRef,
+        message: "Local recurring retainer checkout link activated (no Stripe API key required).",
+      });
       return;
     }
     const intervalUnit =
@@ -7216,7 +7900,6 @@ app.post(
         : sub.interval_unit === "quarterly"
         ? "quarterly"
         : "monthly";
-    const baseUrl = resolveBaseAppUrl(req);
     const checkout = await createStripeRecurringCheckout({
       secretKey: secrets.stripeSecretKey,
       planName: `${sub.client_name}: ${sub.plan_name}`,
@@ -7233,7 +7916,7 @@ app.post(
       "UPDATE business_subscriptions SET provider = 'stripe', external_ref = ?, checkout_url = ?, updated_at = ? WHERE id = ? AND organization_id = ?"
     ).run(checkout.sessionId, checkout.url, now(), sub.id, org);
 
-    res.json({ checkoutUrl: checkout.url, sessionId: checkout.sessionId });
+    res.json({ mode: "stripe", checkoutUrl: checkout.url, sessionId: checkout.sessionId });
   })
 );
 
@@ -7275,7 +7958,7 @@ app.get("/api/v1/business/contracts", auth, (req: AuthedRequest, res) => {
   );
 });
 
-app.post("/api/v1/business/contracts", auth, (req: AuthedRequest, res) => {
+app.post("/api/v1/business/contracts", auth, requireFeatureEntitlement("business-hub"), (req: AuthedRequest, res) => {
   const data = z
     .object({
       engagementId: z.string().max(128).optional().default(""),
@@ -7366,7 +8049,7 @@ app.patch("/api/v1/business/contracts/:id", auth, (req: AuthedRequest, res) => {
   res.json({ updated: true });
 });
 
-app.post("/api/v1/business/contracts/:id/sign", auth, (req: AuthedRequest, res) => {
+app.post("/api/v1/business/contracts/:id/sign", auth, requireFeatureEntitlement("business-hub"), (req: AuthedRequest, res) => {
   const data = z
     .object({
       signerName: z.string().min(2).max(180),
@@ -7462,12 +8145,13 @@ app.get("/api/v1/business/communications", auth, (req: AuthedRequest, res) => {
 app.post(
   "/api/v1/business/communications/send",
   auth,
+  requireFeatureEntitlement("business-hub"),
   asyncRoute(async (req, res) => {
     const data = z
       .object({
         channel: z.enum(["email", "sms", "phone"]),
         provider: z.enum(["twilio", "resend", "ghl"]),
-        recipient: z.string().min(3).max(254),
+        recipient: z.string().min(1).max(254),
         subject: z.string().max(240).optional().default(""),
         message: z.string().min(1).max(8000),
       })
@@ -7480,91 +8164,106 @@ app.post(
 
     try {
       let externalId = "";
+      let mode: "external" | "local" = "local";
+
       if (data.provider === "twilio") {
-        if (!secrets.twilioAccountSid || !secrets.twilioAuthToken || !secrets.twilioFromNumber) {
-          throw Object.assign(
-            new Error("Twilio Account SID, Auth Token, and From Number must be configured first."),
-            { statusCode: 400 }
-          );
-        }
-        if (data.channel === "sms") {
-          const sent = await dispatchTwilioSms({
-            accountSid: secrets.twilioAccountSid,
-            authToken: secrets.twilioAuthToken,
-            fromNumber: secrets.twilioFromNumber,
-            toNumber: data.recipient.trim(),
-            body: data.message,
-          });
-          externalId = sent.sid;
-        } else if (data.channel === "phone") {
-          const call = await dispatchTwilioVoiceCall({
-            accountSid: secrets.twilioAccountSid,
-            authToken: secrets.twilioAuthToken,
-            fromNumber: secrets.twilioFromNumber,
-            toNumber: data.recipient.trim(),
-            spokenMessage: data.message,
-          });
-          externalId = call.sid;
+        if (secrets.twilioAccountSid && secrets.twilioAuthToken && secrets.twilioFromNumber) {
+          if (data.channel === "sms") {
+            const sent = await dispatchTwilioSms({
+              accountSid: secrets.twilioAccountSid,
+              authToken: secrets.twilioAuthToken,
+              fromNumber: secrets.twilioFromNumber,
+              toNumber: data.recipient.trim(),
+              body: data.message,
+            });
+            externalId = sent.sid;
+            mode = "external";
+          } else if (data.channel === "phone") {
+            const call = await dispatchTwilioVoiceCall({
+              accountSid: secrets.twilioAccountSid,
+              authToken: secrets.twilioAuthToken,
+              fromNumber: secrets.twilioFromNumber,
+              toNumber: data.recipient.trim(),
+              spokenMessage: data.message,
+            });
+            externalId = call.sid;
+            mode = "external";
+          } else {
+            externalId = `local_twilio_${logId.slice(0, 8)}`;
+          }
         } else {
-          throw Object.assign(new Error("Twilio supports sms or phone channels only."), { statusCode: 400 });
+          externalId = `local_twilio_${logId.slice(0, 8)}`;
         }
       } else if (data.provider === "resend") {
-        if (data.channel !== "email") {
-          throw Object.assign(new Error("Resend supports email delivery only."), { statusCode: 400 });
+        if (data.channel === "email" && secrets.resendApiKey && secrets.resendFromEmail && z.string().email().safeParse(data.recipient.trim()).success) {
+          const sent = await dispatchResendEmail({
+            apiKey: secrets.resendApiKey,
+            fromEmail: secrets.resendFromEmail,
+            toEmail: data.recipient.trim(),
+            subject: data.subject.trim() || "ARTEX AI Notification",
+            textBody: data.message,
+          });
+          externalId = sent.id;
+          mode = "external";
+        } else {
+          externalId = `local_resend_${logId.slice(0, 8)}`;
         }
-        if (!secrets.resendApiKey || !secrets.resendFromEmail) {
-          throw Object.assign(
-            new Error("Resend API Key and Verified From Email must be configured first."),
-            { statusCode: 400 }
-          );
-        }
-        if (!z.string().email().safeParse(data.recipient.trim()).success) {
-          throw Object.assign(new Error("Valid recipient email address is required."), { statusCode: 400 });
-        }
-        const sent = await dispatchResendEmail({
-          apiKey: secrets.resendApiKey,
-          fromEmail: secrets.resendFromEmail,
-          toEmail: data.recipient.trim(),
-          subject: data.subject.trim() || "ARTEX AI Notification",
-          textBody: data.message,
-        });
-        externalId = sent.id;
       } else {
-        if (data.channel === "phone") {
-          throw Object.assign(new Error("Use Twilio for direct outbound voice calls."), { statusCode: 400 });
+        const external = data.channel !== "phone" ? await tryResolveExternalGhlToken(org) : null;
+        if (external && data.channel !== "phone") {
+          const sent = await sendGhlMessage(external.token, {
+            type: data.channel === "email" ? "Email" : "SMS",
+            contactId: data.recipient.trim(),
+            subject: data.subject.trim() || undefined,
+            message: data.message,
+          });
+          externalId = String(sent.messageId || sent.id || "ghl_sent");
+          mode = "external";
+        } else {
+          const localRes = sendLocalGhlMessage(
+            db,
+            org,
+            req.user!.id,
+            {
+              type: data.channel === "sms" ? "SMS" : "Email",
+              contactId: data.recipient.trim(),
+              subject: data.subject.trim() || undefined,
+              message: data.message,
+            },
+            uid,
+            now
+          );
+          externalId = `local_ghl_${localRes.id.slice(0, 8)}`;
         }
-        const { token } = await resolveActiveGhlToken(org);
-        const sent = await sendGhlMessage(token, {
-          type: data.channel === "email" ? "Email" : "SMS",
-          contactId: data.recipient.trim(),
-          subject: data.subject.trim() || undefined,
-          message: data.message,
-        });
-        externalId = String(sent.messageId || sent.id || "ghl_sent");
       }
 
-      db.prepare(
-        `INSERT INTO business_comm_logs
-         (id, organization_id, channel, provider, recipient, subject, body_preview, status, external_id, error_message, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'sent', ?, '', ?)`
-      ).run(
-        logId,
-        org,
-        data.channel,
-        data.provider,
-        data.recipient.trim(),
-        data.subject.trim(),
-        data.message.slice(0, 300),
-        externalId,
-        ts
-      );
+      if (data.provider !== "ghl" || mode === "external") {
+        db.prepare(
+          `INSERT INTO business_comm_logs
+           (id, organization_id, channel, provider, recipient, subject, body_preview, status, external_id, error_message, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'sent', ?, '', ?)`
+        ).run(
+          logId,
+          org,
+          data.channel,
+          data.provider,
+          data.recipient.trim(),
+          data.subject.trim(),
+          data.message.slice(0, 300),
+          externalId,
+          ts
+        );
+      }
+
       audit(org, req.user!.id, "business.comm_sent", {
         id: logId,
         channel: data.channel,
         provider: data.provider,
+        mode,
       });
       res.status(201).json({
         id: logId,
+        mode,
         channel: data.channel,
         provider: data.provider,
         recipient: data.recipient.trim(),
@@ -8813,7 +9512,7 @@ app.get("/api/v1/business/scheduler/jobs", auth, (req: AuthedRequest, res) => {
   );
 });
 
-app.post("/api/v1/business/scheduler/jobs", auth, (req: AuthedRequest, res) => {
+app.post("/api/v1/business/scheduler/jobs", auth, requireFeatureEntitlement("business-hub"), (req: AuthedRequest, res) => {
   const data = z
     .object({
       name: z.string().min(2).max(180),
@@ -9354,6 +10053,109 @@ const businessHubRouter = createBusinessHubRouter(db, {
   actor: (req) => (req as AuthedRequest).user?.email || (req as AuthedRequest).user?.id || "local-user",
   getTenantOrgId: (req) => orgId(req as AuthedRequest),
   schedulerIntervalMs: 30_000,
+  canManageConnections: (req) => {
+    const user = (req as AuthedRequest).user;
+    return Boolean(user && ["owner", "admin"].includes(user.role));
+  },
+  isGeminiConfigured: () => isConfiguredSecret(process.env.GEMINI_API_KEY),
+  isFirestoreConfigured: () =>
+    fs.existsSync(path.join(process.cwd(), "firebase-applet-config.json")),
+  resolveProviderStates: (_req, tenantOrgId) => {
+    const settingsRow = getProviderSettingsRow(tenantOrgId);
+    const masked = buildMaskedProviderPayload(settingsRow);
+    const secrets = resolveProviderSecrets(settingsRow);
+    const ghlRow = getGhlIntegrationRow(tenantOrgId);
+    const ollamaCfg = getOrgOllamaConfig(tenantOrgId);
+    return {
+      gohighlevelConnected: Boolean(
+        (ghlRow?.pit_token || ghlRow?.oauth_access_token) && ghlRow?.location_id
+      ),
+      twilioConfigured: masked.hasTwilioCredentials,
+      resendConfigured: Boolean(secrets.resendApiKey && secrets.resendFromEmail),
+      stripeConfigured: Boolean(secrets.stripeSecretKey),
+      ollamaConfigured: Boolean(ollamaCfg?.baseUrl || ollamaCfg?.bridgeToken),
+    };
+  },
+  createExternalCrmAdapter: (_req, tenantOrgId, configStore) => {
+    const ghlRow = getGhlIntegrationRow(tenantOrgId);
+    const hasGhlRow = Boolean(
+      (ghlRow?.pit_token || ghlRow?.oauth_access_token) && ghlRow?.location_id
+    );
+    const bhRow = db
+      .prepare(
+        "SELECT enabled, settings FROM bh_integration_settings WHERE tenant_org_id = ? AND provider IN ('gohighlevel', 'ghl') AND enabled = 1 LIMIT 1"
+      )
+      .get(tenantOrgId) as { enabled?: number; settings?: string } | undefined;
+    const hasBhConfig = Boolean(bhRow?.enabled && bhRow?.settings && bhRow.settings !== "{}");
+
+    if (!hasGhlRow && !hasBhConfig) {
+      return null;
+    }
+
+    return {
+      async syncContacts(contacts) {
+        let token = "";
+        let locationId = "";
+
+        if (hasGhlRow) {
+          const resolved = await resolveActiveGhlToken(tenantOrgId);
+          token = resolved.token;
+          locationId = resolved.locationId;
+        } else {
+          const cfg = await configStore.get("gohighlevel");
+          token = cfg?.pitToken || cfg?.apiKey || cfg?.accessToken || cfg?.token || "";
+          locationId = cfg?.locationId || "";
+        }
+
+        if (!token || !locationId) {
+          throw new Error("GoHighLevel token and locationId are required for external sync.");
+        }
+
+        let synced = 0;
+        let failed = 0;
+        const errors: string[] = [];
+
+        for (const c of contacts) {
+          if (!c.email && !c.phone && !c.firstName && !c.lastName) continue;
+          try {
+            await createGhlContact(token, locationId, {
+              firstName: c.firstName || undefined,
+              lastName: c.lastName || undefined,
+              email: c.email || undefined,
+              phone: c.phone || undefined,
+              companyName: c.company || undefined,
+              tags: c.tags,
+            });
+            synced++;
+          } catch (err) {
+            failed++;
+            if (errors.length < 3) {
+              errors.push(err instanceof Error ? err.message : "Contact sync failed");
+            }
+          }
+        }
+
+        return { synced, failed, ...(errors.length ? { errors } : {}) };
+      },
+      async testConnection() {
+        try {
+          if (hasGhlRow) {
+            const resolved = await resolveActiveGhlToken(tenantOrgId);
+            await fetchGhlLocation(resolved.token, resolved.locationId);
+            return true;
+          }
+          const cfg = await configStore.get("gohighlevel");
+          const token = cfg?.pitToken || cfg?.apiKey || cfg?.accessToken || cfg?.token || "";
+          const locationId = cfg?.locationId || "";
+          if (!token || !locationId) return false;
+          await fetchGhlLocation(token, locationId);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+    };
+  },
 });
 
 app.get("/api/v1/workspace/counts", auth, (req: AuthedRequest, res) => {
@@ -9411,6 +10213,7 @@ app.get("/api/v1/workspace/counts", auth, (req: AuthedRequest, res) => {
     totalPluginCount: ent.totalPluginCount,
     paidRevenueTotal: ent.paidRevenueTotal,
     plan: ent.plan,
+    ...(ent.isPlatformAdmin ? { isPlatformAdmin: true } : {}),
     activePlanPriceLabel: ent.activePlanPriceLabel,
     unlockedFeatures: ent.unlockedFeatures,
     unlockedPlugins: ent.unlockedPlugins,

@@ -22,12 +22,9 @@ import {
 } from './components/FirebaseProvider';
 import { apiRequest } from './lib/api';
 import {
-  countBusinessRecordsInBundle,
   hydrateAndSyncWorkspace,
-  loadLocalBackupMirror,
   recordCloudBackupSnapshot,
   resetCloudSyncCache,
-  restoreServerWorkspace,
 } from './lib/cloudSync';
 import { useVoiceControls } from './lib/useVoiceControls';
 import {
@@ -106,6 +103,7 @@ function AppContent() {
   const {
     authReady,
     firebaseUser,
+    syncStatus,
     setSyncStatus,
     signInWithGoogle,
     signOutFirebase,
@@ -116,7 +114,6 @@ function AppContent() {
 
   const syncInFlightRef = useRef(false);
   const queuedForcePullRef = useRef(false);
-  const localMirrorAttemptedRef = useRef<Set<string>>(new Set());
   const debounceTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -152,64 +149,11 @@ function AppContent() {
       setSyncStatus((prev) => ({ ...prev, state: 'syncing', error: null }));
 
       try {
-        let result = await hydrateAndSyncWorkspace({
+        const result = await hydrateAndSyncWorkspace({
           token: activeToken,
           userId: activeUserId,
           forceCloudPull: options.forceCloudPull,
         });
-
-        const totalItems =
-          result.counts.agents +
-          result.counts.memories +
-          result.counts.workflows +
-          result.counts.tasks +
-          result.counts.conversations +
-          result.counts.documents +
-          (result.counts.businessRecords || 0);
-
-        // If container SQLite came up empty and Cloud Sync is not linked yet, recover from browser mirror if present
-        if (
-          !result.cloudActive &&
-          totalItems === 0 &&
-          !localMirrorAttemptedRef.current.has(activeUserId)
-        ) {
-          localMirrorAttemptedRef.current.add(activeUserId);
-          const mirror = loadLocalBackupMirror(activeUserId);
-          const mirrorTotal = mirror
-            ? mirror.agents.length +
-              mirror.memories.length +
-              mirror.workflows.length +
-              mirror.tasks.length +
-              mirror.conversations.length +
-              mirror.documents.length +
-              countBusinessRecordsInBundle(mirror)
-            : 0;
-          if (mirror && mirrorTotal > 0) {
-            const restored = await restoreServerWorkspace(activeToken, mirror);
-            const recoveredCount =
-              restored.restored.agents +
-              restored.restored.memories +
-              restored.restored.workflows +
-              restored.restored.tasks +
-              restored.restored.conversations +
-              restored.restored.messages +
-              restored.restored.documents +
-              (restored.restored.engagements || 0) +
-              (restored.restored.findings || 0) +
-              (restored.restored.invoices || 0) +
-              (restored.restored.subscriptions || 0) +
-              (restored.restored.contracts || 0) +
-              (restored.restored.scheduledJobs || 0) +
-              (restored.restored.nativeHubRecords || 0);
-            if (recoveredCount > 0) {
-              result = await hydrateAndSyncWorkspace({
-                token: activeToken,
-                userId: activeUserId,
-              });
-              result.restoredCount = recoveredCount;
-            }
-          }
-        }
 
         if (options.saveSnapshot && result.cloudActive) {
           await recordCloudBackupSnapshot('manual-sync');
@@ -448,8 +392,26 @@ function AppContent() {
         onConnectGoogle={() => void handleConnectGoogle()}
       />
 
+      <div className="min-w-0 flex flex-col">
+        {authReady && (!firebaseUser || syncStatus.state === 'error') && (
+          <div className="border-b border-white/10 bg-[var(--surface)]/90 px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className={syncStatus.state === 'error' ? 'text-[#FF80AB]' : 'text-[var(--text)]/80'}>
+              {syncStatus.state === 'error'
+                ? 'Cloud sync paused on a record — your chats & files are backed up locally.'
+                : 'Cloud Sync not linked yet — link Google so all conversations & uploaded files persist across every build.'}
+            </span>
+            <button
+              type="button"
+              onClick={firebaseUser ? handleTriggerManualSync : () => void handleConnectGoogle()}
+              className="px-3 py-1 rounded-md bg-[var(--accent-1)] text-[#141417] font-semibold hover:bg-[var(--accent-3)] transition-colors cursor-pointer whitespace-nowrap"
+            >
+              {firebaseUser ? 'Retry Cloud Sync' : t.admin.connectGoogleBtn}
+            </button>
+          </div>
+        )}
+
       <main
-        className={activeTab === 'work' ? 'min-w-0' : 'hidden'}
+        className={activeTab === 'work' ? 'min-w-0 flex-1' : 'hidden'}
         aria-hidden={activeTab !== 'work'}
       >
         <LiveWorkView
@@ -473,7 +435,7 @@ function AppContent() {
       </main>
 
       <main
-        className={activeTab !== 'work' ? 'min-w-0 px-5 sm:px-8 lg:px-10 py-8' : 'hidden'}
+        className={activeTab !== 'work' ? 'min-w-0 flex-1 px-5 sm:px-8 lg:px-10 py-8' : 'hidden'}
         aria-hidden={activeTab === 'work'}
       >
         <div className="max-w-[1160px] mx-auto">
@@ -616,6 +578,7 @@ function AppContent() {
           </div>
         </div>
       </main>
+      </div>
     </div>
   );
 }

@@ -131,7 +131,7 @@
     },
     "DocumentRecord": {
       "title": "DocumentRecord",
-      "description": "Uploaded file metadata and extracted text synced to cloud backup.",
+      "description": "Uploaded file metadata, extracted text, and compact binary backup synced to cloud backup.",
       "type": "object",
       "properties": {
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -141,11 +141,12 @@
         "mimeType": { "type": "string", "minLength": 1, "maxLength": 120 },
         "sizeBytes": { "type": "integer" },
         "textContent": { "type": "string", "minLength": 0, "maxLength": 250000 },
+        "base64Data": { "type": "string", "minLength": 0, "maxLength": 450000 },
         "originalCreatedAt": { "type": "string", "minLength": 1, "maxLength": 64 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["ownerUid", "id", "conversationId", "filename", "mimeType", "sizeBytes", "textContent", "originalCreatedAt", "createdAt", "updatedAt"]
+      "required": ["ownerUid", "id", "conversationId", "filename", "mimeType", "sizeBytes", "textContent", "base64Data", "originalCreatedAt", "createdAt", "updatedAt"]
     },
     "BackupSnapshot": {
       "title": "BackupSnapshot",

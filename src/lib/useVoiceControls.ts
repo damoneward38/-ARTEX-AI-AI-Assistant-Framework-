@@ -62,12 +62,16 @@ interface UseVoiceControlsOptions {
 
 export type VoiceControls = ReturnType<typeof useVoiceControls>;
 
-// Responsive human pause tolerances with long-speech capacity for continuous 24h conversation
+// Responsive human pause tolerances with click/echo rejection for continuous 24h conversation
 const VAD_SILENCE_COMMIT_MS = 950;
 const VAD_MAX_UTTERANCE_MS = 120_000;
+const VAD_PRE_SPEECH_TRIGGER_MS = 150;
+const VAD_MIN_SPEECH_ACTIVE_MS = 220;
+const VAD_MIN_BLOB_BYTES = 1400;
 const SPEECH_REC_DEBOUNCE_MS = 450;
 const SPEECH_REC_INTERIM_EXTEND_MS = 850;
-const POST_SPEECH_ECHO_GUARD_MS = 250;
+const POST_SPEECH_ECHO_GUARD_MS = 900;
+const STARTUP_MIC_SETTLE_MS = 650;
 const TTS_SINGLE_CHUNK_MAX_CHARS = 420;
 const TTS_FIRST_CHUNK_MAX_CHARS = 240;
 const TTS_CHUNK_MAX_CHARS = 520;
@@ -137,6 +141,36 @@ function normalizePhrase(value: string): string {
     .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function isNonSpeechArtifact(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  if (/^[\[(*<]+[^\]\)*>]{1,40}[\])*>\.\s]*$/i.test(trimmed)) return true;
+  const cleaned = trimmed
+    .replace(/[\[(][^\])]{1,40}[\])]/g, ' ')
+    .replace(/\*[^*]{1,40}\*/g, ' ')
+    .trim();
+  if (!cleaned || !/[\p{L}\p{N}]/u.test(cleaned)) return true;
+  return /^(click|clicking|tap|tapping|pop|static|silence|inaudible|noise|no[_\s-]*speech|blank[_\s-]*audio|applause|cough|sigh|breath(?:ing)?)$/i.test(
+    cleaned.replace(/[.!?,;:\s]+$/g, '')
+  );
+}
+
+function isLikelyEchoPhrase(candidateNorm: string, lastSpokenNorm: string): boolean {
+  if (!candidateNorm || !lastSpokenNorm || candidateNorm.length < 3) return false;
+  if (lastSpokenNorm.includes(candidateNorm) || candidateNorm === lastSpokenNorm) {
+    return true;
+  }
+  const candWords = candidateNorm.split(' ').filter((w) => w.length >= 2);
+  if (candWords.length >= 2) {
+    const spokenSet = new Set(lastSpokenNorm.split(' ').filter((w) => w.length >= 2));
+    const hits = candWords.filter((w) => spokenSet.has(w)).length;
+    if (hits / candWords.length >= 0.8) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function cleanTextForChunking(input: string): string {
@@ -341,6 +375,7 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
   // Unlocked audio playback refs (persists across 24h session without autoplay blocking)
   const playbackAudioCtxRef = useRef<AudioContext | null>(null);
   const activeBufferSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const activeGainNodeRef = useRef<GainNode | null>(null);
   const sharedAudioElRef = useRef<HTMLAudioElement | null>(null);
   const isPlayingAudioRef = useRef(false);
   const echoGuardUntilMsRef = useRef(0);
@@ -372,7 +407,10 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
   const vadPreSpeechStartMsRef = useRef(0);
   const vadRecordingStartedAtMsRef = useRef(0);
   const vadLastLoudMsRef = useRef(0);
-  const vadNoiseFloorRef = useRef(0.004);
+  const vadLastFrameMsRef = useRef(0);
+  const vadSpeechActiveMsRef = useRef(0);
+  const vadPeakRmsRef = useRef(0);
+  const vadNoiseFloorRef = useRef(0.005);
   const vadDiscardNextRef = useRef(false);
   const vadBusyRef = useRef(false);
   const lastMeterUpdateMsRef = useRef(0);
@@ -498,6 +536,9 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
     vadSpeakingRef.current = false;
     vadPreSpeechStartMsRef.current = 0;
     vadRecordingStartedAtMsRef.current = 0;
+    vadSpeechActiveMsRef.current = 0;
+    vadPeakRmsRef.current = 0;
+    vadLastFrameMsRef.current = 0;
     vadChunksRef.current = [];
     if (vadAudioCtxRef.current) {
       vadAudioCtxRef.current.close().catch(() => {});
@@ -547,15 +588,35 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
   const stopSpeaking = useCallback(() => {
     speechTokenRef.current += 1;
 
-    if (activeBufferSourceRef.current) {
+    if (activeGainNodeRef.current && playbackAudioCtxRef.current) {
       try {
-        activeBufferSourceRef.current.onended = null;
-        activeBufferSourceRef.current.stop();
-        activeBufferSourceRef.current.disconnect();
+        const gainNode = activeGainNodeRef.current;
+        const nowTime = playbackAudioCtxRef.current.currentTime;
+        gainNode.gain.cancelScheduledValues(nowTime);
+        gainNode.gain.setValueAtTime(gainNode.gain.value, nowTime);
+        gainNode.gain.linearRampToValueAtTime(0.0001, nowTime + 0.015);
       } catch {
-        // Ignore already-stopped source node
+        // Ignore gain fade failure
       }
+    }
+
+    if (activeBufferSourceRef.current) {
+      const src = activeBufferSourceRef.current;
+      const gain = activeGainNodeRef.current;
       activeBufferSourceRef.current = null;
+      activeGainNodeRef.current = null;
+      src.onended = null;
+      window.setTimeout(() => {
+        try {
+          src.stop();
+          src.disconnect();
+          gain?.disconnect();
+        } catch {
+          // Ignore already-stopped source node
+        }
+      }, 20);
+    } else {
+      activeGainNodeRef.current = null;
     }
 
     if (sharedAudioElRef.current) {
@@ -574,7 +635,10 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
     }
 
     if (isPlayingAudioRef.current) {
-      echoGuardUntilMsRef.current = Date.now() + POST_SPEECH_ECHO_GUARD_MS;
+      echoGuardUntilMsRef.current = Math.max(
+        echoGuardUntilMsRef.current,
+        Date.now() + POST_SPEECH_ECHO_GUARD_MS
+      );
     }
     isPlayingAudioRef.current = false;
     setSynthesizingId(null);
@@ -587,6 +651,7 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
   const handleRecognizedUtterance = useCallback((rawTranscript: string) => {
     const clean = rawTranscript.trim();
     if (!clean || !continuousActiveRef.current || continuousPausedRef.current) return;
+    if (isNonSpeechArtifact(clean)) return;
 
     if (isPlayingAudioRef.current || Date.now() < echoGuardUntilMsRef.current) {
       return;
@@ -597,9 +662,8 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
     const elapsedSinceSpeech = Date.now() - lastSpokenAtRef.current;
     if (
       lastSpoken &&
-      elapsedSinceSpeech < 3000 &&
-      normalized.length >= 4 &&
-      (lastSpoken.includes(normalized) || normalized === lastSpoken)
+      elapsedSinceSpeech < 5000 &&
+      isLikelyEchoPhrase(normalized, lastSpoken)
     ) {
       return;
     }
@@ -670,6 +734,8 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
       const beginUtteranceRecording = () => {
         if (!supportsRecorder || vadRecorderRef.current || !vadStreamRef.current) return;
         vadDiscardNextRef.current = false;
+        vadSpeechActiveMsRef.current = VAD_PRE_SPEECH_TRIGGER_MS;
+        vadPeakRmsRef.current = 0;
         const recorder = preferredMime
           ? new MediaRecorder(vadStreamRef.current, { mimeType: preferredMime })
           : new MediaRecorder(vadStreamRef.current);
@@ -686,22 +752,40 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
           const mime = recorder.mimeType || preferredMime || 'audio/webm';
           const blob = new Blob(vadChunksRef.current, { type: mime });
           const discarded = vadDiscardNextRef.current;
+          const speechActiveMs = vadSpeechActiveMsRef.current;
+          const peakRms = vadPeakRmsRef.current;
+          const minPeakRequired = Math.max(0.018, vadNoiseFloorRef.current * 3.0);
+
           vadDiscardNextRef.current = false;
           vadChunksRef.current = [];
           vadRecorderRef.current = null;
           vadSpeakingRef.current = false;
           vadRecordingStartedAtMsRef.current = 0;
+          vadSpeechActiveMsRef.current = 0;
+          vadPeakRmsRef.current = 0;
 
-          const recDeliveredRecently = Date.now() - lastFinalSpeechRecAtRef.current < 1800;
+          const recDeliveredRecently = Date.now() - lastFinalSpeechRecAtRef.current < 2000;
+          const inEchoGuard =
+            isPlayingAudioRef.current || Date.now() < echoGuardUntilMsRef.current;
 
           if (
             discarded ||
+            inEchoGuard ||
             recDeliveredRecently ||
-            blob.size < 900 ||
+            speechActiveMs < VAD_MIN_SPEECH_ACTIVE_MS ||
+            peakRms < minPeakRequired ||
+            blob.size < VAD_MIN_BLOB_BYTES ||
             !continuousActiveRef.current ||
             continuousPausedRef.current ||
             vadBusyRef.current
           ) {
+            if (
+              continuousActiveRef.current &&
+              !continuousPausedRef.current &&
+              !isPlayingAudioRef.current
+            ) {
+              setContinuousStatus('listening');
+            }
             return;
           }
 
@@ -718,8 +802,9 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
               mime,
               localeRef.current
             );
-            if (transcript.trim()) {
-              handleRecognizedUtterance(transcript.trim());
+            const cleaned = transcript.trim();
+            if (cleaned && !isNonSpeechArtifact(cleaned)) {
+              handleRecognizedUtterance(cleaned);
             } else if (
               continuousActiveRef.current &&
               !continuousPausedRef.current &&
@@ -748,6 +833,8 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
         recorder.start(250);
       };
 
+      vadLastFrameMsRef.current = performance.now();
+
       const tick = () => {
         if (!continuousActiveRef.current || continuousPausedRef.current || !vadAudioCtxRef.current) {
           return;
@@ -760,6 +847,8 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
         }
         const rms = Math.sqrt(sumSq / samples.length);
         const now = performance.now();
+        const dtMs = vadLastFrameMsRef.current > 0 ? Math.min(80, Math.max(0, now - vadLastFrameMsRef.current)) : 16;
+        vadLastFrameMsRef.current = now;
 
         const isEchoGated =
           isPlayingAudioRef.current || Date.now() < echoGuardUntilMsRef.current;
@@ -780,35 +869,44 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
             }
           }
           vadPreSpeechStartMsRef.current = 0;
+          vadSpeechActiveMsRef.current = 0;
+          vadPeakRmsRef.current = 0;
           vadRafRef.current = window.requestAnimationFrame(tick);
           return;
         }
 
         if (!vadSpeakingRef.current) {
           const updated = vadNoiseFloorRef.current * 0.96 + rms * 0.04;
-          vadNoiseFloorRef.current = Math.max(0.002, Math.min(0.014, updated));
+          vadNoiseFloorRef.current = Math.max(0.003, Math.min(0.018, updated));
         }
 
-        const speakThreshold = Math.max(0.009, vadNoiseFloorRef.current * 2.4);
-        const silenceThreshold = Math.max(0.005, vadNoiseFloorRef.current * 1.5);
+        const speakThreshold = Math.max(0.015, vadNoiseFloorRef.current * 2.8);
+        const silenceThreshold = Math.max(0.008, vadNoiseFloorRef.current * 1.8);
 
         if (!vadBusyRef.current) {
           if (!vadSpeakingRef.current) {
             if (rms > speakThreshold) {
               if (vadPreSpeechStartMsRef.current === 0) {
                 vadPreSpeechStartMsRef.current = now;
-              } else if (now - vadPreSpeechStartMsRef.current > 70) {
+              } else if (now - vadPreSpeechStartMsRef.current >= VAD_PRE_SPEECH_TRIGGER_MS) {
                 vadSpeakingRef.current = true;
                 vadPreSpeechStartMsRef.current = 0;
                 vadLastLoudMsRef.current = now;
                 beginUtteranceRecording();
+                vadPeakRmsRef.current = Math.max(vadPeakRmsRef.current, rms);
               }
             } else {
               vadPreSpeechStartMsRef.current = 0;
             }
           } else {
+            if (rms > vadPeakRmsRef.current) {
+              vadPeakRmsRef.current = rms;
+            }
             if (rms > silenceThreshold) {
               vadLastLoudMsRef.current = now;
+              if (rms > speakThreshold * 0.85) {
+                vadSpeechActiveMsRef.current += dtMs;
+              }
             } else if (
               vadRecorderRef.current &&
               vadRecorderRef.current.state === 'recording' &&
@@ -867,7 +965,14 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
         if (!continuousActiveRef.current || continuousPausedRef.current) return;
         const combined = pendingSpeechPartsRef.current.join(' ').trim();
         pendingSpeechPartsRef.current = [];
-        if (!combined) return;
+        if (
+          !combined ||
+          isNonSpeechArtifact(combined) ||
+          isPlayingAudioRef.current ||
+          Date.now() < echoGuardUntilMsRef.current
+        ) {
+          return;
+        }
 
         lastFinalSpeechRecAtRef.current = Date.now();
         if (vadRecorderRef.current && vadRecorderRef.current.state === 'recording') {
@@ -900,9 +1005,13 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
 
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const result = event.results[i];
-        const piece = result?.[0]?.transcript || '';
+        const alt = result?.[0];
+        const piece = alt?.transcript || '';
         if (!piece) continue;
         if (result.isFinal) {
+          if (typeof alt.confidence === 'number' && alt.confidence > 0 && alt.confidence < 0.35) {
+            continue;
+          }
           finalTranscript += `${piece} `;
         } else {
           liveInterim += `${piece} `;
@@ -910,7 +1019,7 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
       }
 
       const trimmedInterim = liveInterim.trim();
-      if (trimmedInterim) {
+      if (trimmedInterim && !isNonSpeechArtifact(trimmedInterim)) {
         setInterimTranscript(trimmedInterim);
         if (pendingSpeechPartsRef.current.length > 0) {
           scheduleFlushSpeechBuffer(SPEECH_REC_INTERIM_EXTEND_MS);
@@ -918,7 +1027,7 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
       }
 
       finalTranscript = finalTranscript.trim();
-      if (!finalTranscript) return;
+      if (!finalTranscript || isNonSpeechArtifact(finalTranscript)) return;
 
       pendingSpeechPartsRef.current.push(finalTranscript);
       setInterimTranscript(pendingSpeechPartsRef.current.join(' '));
@@ -1077,6 +1186,10 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
 
       stopSpeaking();
       stopContinuousCapture();
+      echoGuardUntilMsRef.current = Math.max(
+        echoGuardUntilMsRef.current,
+        Date.now() + STARTUP_MIC_SETTLE_MS
+      );
 
       const micReady = await startVadCaptureLoop();
       if (!micReady) return;
@@ -1109,6 +1222,10 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
       stopSpeaking();
       setContinuousStatus('paused');
     } else {
+      echoGuardUntilMsRef.current = Math.max(
+        echoGuardUntilMsRef.current,
+        Date.now() + STARTUP_MIC_SETTLE_MS
+      );
       setContinuousStatus('listening');
       const micReady = await startVadCaptureLoop();
       if (micReady) {
@@ -1433,16 +1550,38 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
 
           await new Promise<void>((resolve) => {
             const source = ctx.createBufferSource();
+            const gain = ctx.createGain();
+            const dur = Math.max(0.05, decoded.duration);
+            const nowAudioTime = ctx.currentTime;
+
+            gain.gain.setValueAtTime(0.001, nowAudioTime);
+            gain.gain.linearRampToValueAtTime(1.0, nowAudioTime + Math.min(0.012, dur * 0.25));
+            if (dur > 0.04) {
+              gain.gain.setValueAtTime(1.0, nowAudioTime + dur - 0.015);
+              gain.gain.linearRampToValueAtTime(0.0001, nowAudioTime + dur);
+            }
+
             source.buffer = decoded;
-            source.connect(ctx.destination);
+            source.connect(gain);
+            gain.connect(ctx.destination);
             activeBufferSourceRef.current = source;
+            activeGainNodeRef.current = gain;
 
             const maxWaitMs = Math.min(
               CHUNK_PLAYBACK_TIMEOUT_MS,
               Math.max(4000, Math.ceil(decoded.duration * 1000) + 2500)
             );
             const safetyTimer = window.setTimeout(() => {
-              activeBufferSourceRef.current = null;
+              if (activeBufferSourceRef.current === source) {
+                activeBufferSourceRef.current = null;
+                activeGainNodeRef.current = null;
+              }
+              try {
+                source.disconnect();
+                gain.disconnect();
+              } catch {
+                // Ignore
+              }
               resolve();
             }, maxWaitMs);
 
@@ -1450,6 +1589,13 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
               window.clearTimeout(safetyTimer);
               if (activeBufferSourceRef.current === source) {
                 activeBufferSourceRef.current = null;
+                activeGainNodeRef.current = null;
+              }
+              try {
+                source.disconnect();
+                gain.disconnect();
+              } catch {
+                // Ignore
               }
               lastSpokenAtRef.current = Date.now();
               resolve();
@@ -1516,6 +1662,16 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
       }
 
       stopSpeaking();
+      clearSpeechDebounce();
+      setInterimTranscript('');
+      if (vadRecorderRef.current && vadRecorderRef.current.state === 'recording') {
+        vadDiscardNextRef.current = true;
+        try {
+          vadRecorderRef.current.stop();
+        } catch {
+          // Ignore
+        }
+      }
       const currentSpeechToken = ++speechTokenRef.current;
       setSynthesizingId(messageId);
       isPlayingAudioRef.current = true;
@@ -1592,12 +1748,17 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
               localeRef.current,
               () => currentSpeechToken !== speechTokenRef.current
             );
+            lastSpokenAtRef.current = Date.now();
           }
         }
       } finally {
         if (currentSpeechToken === speechTokenRef.current) {
           isPlayingAudioRef.current = false;
-          echoGuardUntilMsRef.current = Date.now() + POST_SPEECH_ECHO_GUARD_MS;
+          echoGuardUntilMsRef.current = Math.max(
+            echoGuardUntilMsRef.current,
+            Date.now() + POST_SPEECH_ECHO_GUARD_MS
+          );
+          clearSpeechDebounce();
           setPlayingId(null);
           setSynthesizingId(null);
           if (continuousActiveRef.current && !continuousPausedRef.current) {
@@ -1606,7 +1767,15 @@ export function useVoiceControls({ token, locale }: UseVoiceControlsOptions) {
         }
       }
     },
-    [notifyContinuousIdle, playSynthesizedChunk, playingId, stopSpeaking, unlockAudioPlayback, voiceName]
+    [
+      clearSpeechDebounce,
+      notifyContinuousIdle,
+      playSynthesizedChunk,
+      playingId,
+      stopSpeaking,
+      unlockAudioPlayback,
+      voiceName,
+    ]
   );
 
   const speakTextRef = useRef(speakText);

@@ -298,12 +298,16 @@ export const RevenueAndBillingPanel: React.FC<RevenuePanelProps> = ({
         });
         onNotice('Invoice marked paid.');
       } else if (action === 'stripe_checkout') {
-        const res = await apiRequest<{ paymentUrl: string }>(
+        const res = await apiRequest<{ paymentUrl: string; mode?: string }>(
           `/business/invoices/${id}/checkout`,
           token,
           { method: 'POST' }
         );
-        onNotice(`Stripe Checkout link generated: ${res.paymentUrl}`);
+        onNotice(
+          res.mode === 'stripe'
+            ? `Stripe Checkout link generated: ${res.paymentUrl}`
+            : `Local payment link activated (zero API keys required): ${res.paymentUrl}`
+        );
       } else {
         await apiRequest(`/business/invoices/${id}`, token, { method: 'DELETE' });
       }
@@ -352,12 +356,16 @@ export const RevenueAndBillingPanel: React.FC<RevenuePanelProps> = ({
           body: JSON.stringify({ status: action === 'pause' ? 'paused' : 'active' }),
         });
       } else if (action === 'stripe_checkout') {
-        const res = await apiRequest<{ checkoutUrl: string }>(
+        const res = await apiRequest<{ checkoutUrl: string; mode?: string }>(
           `/business/subscriptions/${id}/checkout`,
           token,
           { method: 'POST' }
         );
-        onNotice(`Stripe recurring checkout link created: ${res.checkoutUrl}`);
+        onNotice(
+          res.mode === 'stripe'
+            ? `Stripe recurring checkout link created: ${res.checkoutUrl}`
+            : `Local recurring retainer link activated (zero API keys required): ${res.checkoutUrl}`
+        );
       } else {
         await apiRequest(`/business/subscriptions/${id}`, token, { method: 'DELETE' });
       }
@@ -697,14 +705,14 @@ export const RevenueAndBillingPanel: React.FC<RevenuePanelProps> = ({
                         Mark Paid
                       </button>
                     )}
-                    {readiness?.providers.hasStripeSecretKey && inv.status !== 'paid' && (
+                    {inv.status !== 'paid' && (
                       <button
                         type="button"
                         disabled={busyId === inv.id}
                         onClick={() => void handleInvoiceAction(inv.id, 'stripe_checkout')}
                         className="px-2 py-1 rounded border border-[#00B8D4]/40 text-[11px] text-[#00B8D4] hover:bg-[#00B8D4]/15 cursor-pointer"
                       >
-                        Stripe Link
+                        {readiness?.providers.hasStripeSecretKey ? 'Stripe Link' : 'Payment Link'}
                       </button>
                     )}
                     <button
@@ -775,16 +783,14 @@ export const RevenueAndBillingPanel: React.FC<RevenuePanelProps> = ({
                     >
                       {sub.status === 'active' ? 'Pause' : 'Resume'}
                     </button>
-                    {readiness?.providers.hasStripeSecretKey && (
-                      <button
-                        type="button"
-                        disabled={busyId === sub.id}
-                        onClick={() => void handleSubscriptionAction(sub.id, 'stripe_checkout')}
-                        className="px-2 py-1 rounded border border-[#00B8D4]/40 text-[11px] text-[#00B8D4] hover:bg-[#00B8D4]/15 cursor-pointer"
-                      >
-                        Stripe Plan
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      disabled={busyId === sub.id}
+                      onClick={() => void handleSubscriptionAction(sub.id, 'stripe_checkout')}
+                      className="px-2 py-1 rounded border border-[#00B8D4]/40 text-[11px] text-[#00B8D4] hover:bg-[#00B8D4]/15 cursor-pointer"
+                    >
+                      {readiness?.providers.hasStripeSecretKey ? 'Stripe Plan' : 'Plan Link'}
+                    </button>
                     <button
                       type="button"
                       onClick={() => void handleSubscriptionAction(sub.id, 'delete')}
@@ -1409,11 +1415,11 @@ export const CommsAndSchedulerPanel: React.FC<CommsAndSchedulerProps> = ({
 
           <div className="rounded-lg border border-white/10 bg-[var(--bg)] p-3 space-y-2 text-xs">
             <div className="font-semibold text-[#E0E0E0] flex items-center justify-between">
-              <span>Twilio Voice &amp; SMS</span>
-              <span className={`font-mono-tabular text-[11px] ${readiness?.providers.hasTwilioCredentials ? 'text-[#4ADE80]' : 'text-[#E0E0E0]/60'}`}>
+              <span>Twilio Voice &amp; SMS (Optional)</span>
+              <span className="font-mono-tabular text-[11px] text-[#4ADE80]">
                 {readiness?.providers.hasTwilioCredentials
                   ? `Connected (${readiness.providers.twilioAccountSidPreview})`
-                  : 'Not Configured'}
+                  : 'Local Mode Active'}
               </span>
             </div>
             <input
@@ -1446,11 +1452,11 @@ export const CommsAndSchedulerPanel: React.FC<CommsAndSchedulerProps> = ({
 
           <div className="rounded-lg border border-white/10 bg-[var(--bg)] p-3 space-y-2 text-xs">
             <div className="font-semibold text-[#E0E0E0] flex items-center justify-between">
-              <span>Resend Transactional Email</span>
-              <span className={`font-mono-tabular text-[11px] ${readiness?.providers.hasResendKey ? 'text-[#4ADE80]' : 'text-[#E0E0E0]/60'}`}>
+              <span>Resend Transactional Email (Optional)</span>
+              <span className="font-mono-tabular text-[11px] text-[#4ADE80]">
                 {readiness?.providers.hasResendKey
                   ? `Configured (${readiness.providers.resendKeyPreview})`
-                  : 'Not Configured'}
+                  : 'Local Mode Active'}
               </span>
             </div>
             <input

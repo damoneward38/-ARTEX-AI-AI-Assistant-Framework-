@@ -150,8 +150,8 @@ service cloud.firestore {
     }
 
     function isValidDocument(data, userId, documentId) {
-      return data.keys().hasAll(['ownerUid', 'id', 'conversationId', 'filename', 'mimeType', 'sizeBytes', 'textContent', 'originalCreatedAt', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['ownerUid', 'id', 'conversationId', 'filename', 'mimeType', 'sizeBytes', 'textContent', 'originalCreatedAt', 'createdAt', 'updatedAt']) &&
+      return data.keys().hasAll(['ownerUid', 'id', 'conversationId', 'filename', 'mimeType', 'sizeBytes', 'textContent', 'base64Data', 'originalCreatedAt', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerUid', 'id', 'conversationId', 'filename', 'mimeType', 'sizeBytes', 'textContent', 'base64Data', 'originalCreatedAt', 'createdAt', 'updatedAt']) &&
         data.ownerUid is string && data.ownerUid == userId && data.ownerUid.size() <= 128 &&
         data.id is string && data.id == documentId && isValidId(data.id) &&
         data.conversationId is string && data.conversationId.size() <= 128 &&
@@ -159,6 +159,7 @@ service cloud.firestore {
         data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 120 &&
         data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 52428800 &&
         data.textContent is string && data.textContent.size() <= 250000 &&
+        data.base64Data is string && data.base64Data.size() <= 450000 &&
         data.originalCreatedAt is string && data.originalCreatedAt.size() >= 1 && data.originalCreatedAt.size() <= 64 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp &&
@@ -383,7 +384,7 @@ service cloud.firestore {
           incoming().createdAt == existing().createdAt &&
           incoming().originalCreatedAt == existing().originalCreatedAt &&
           hasValidParentUser(userId) &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['conversationId', 'filename', 'mimeType', 'sizeBytes', 'textContent', 'updatedAt']);
+          incoming().diff(existing()).affectedKeys().hasOnly(['conversationId', 'filename', 'mimeType', 'sizeBytes', 'textContent', 'base64Data', 'updatedAt']);
         allow delete: if isValidId(userId) && isValidId(documentId) &&
           (isOwner(userId) || isAdmin()) && hasValidParentUser(userId);
       }

@@ -183,6 +183,7 @@ export interface EntitlementRecord {
 export interface OrgEntitlementSummary {
   plan: PlanId;
   isPaid: boolean;
+  isPlatformAdmin?: boolean;
   unlockedFeatures: WorkspaceFeatureKey[];
   unlockedPlugins: PluginId[];
   unlockedBundles: SecureStackBundleId[];
@@ -210,6 +211,7 @@ export interface WorkspaceCountsSnapshot {
   totalPluginCount: number;
   paidRevenueTotal: number;
   plan: PlanId;
+  isPlatformAdmin?: boolean;
   activePlanPriceLabel: string;
   unlockedFeatures: WorkspaceFeatureKey[];
   unlockedPlugins: PluginId[];

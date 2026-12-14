@@ -44,10 +44,17 @@ export function saveUserDraft<T>(
   }
 }
 
+type FillFormAction = Extract<WorkspaceAction, { type: 'fill_form' }>;
+
+const pendingFillForms = new Map<string, FillFormAction>();
+
 export function dispatchWorkspaceActions(actions?: WorkspaceAction[] | null): void {
   if (!Array.isArray(actions) || typeof window === 'undefined') return;
   for (const action of actions) {
     if (!action || typeof action !== 'object') continue;
+    if (action.type === 'fill_form') {
+      pendingFillForms.set(action.target, action);
+    }
     window.dispatchEvent(
       new CustomEvent<WorkspaceAction>('artix:workspace-action', {
         detail: action,
@@ -57,6 +64,23 @@ export function dispatchWorkspaceActions(actions?: WorkspaceAction[] | null): vo
       notifyWorkspaceUpdated(action.scope);
     }
   }
+}
+
+export function consumePendingFillForm(
+  targets: Array<FillFormAction['target']>
+): FillFormAction | null {
+  for (const target of targets) {
+    const found = pendingFillForms.get(target);
+    if (found) {
+      pendingFillForms.delete(target);
+      return found;
+    }
+  }
+  return null;
+}
+
+export function clearPendingFillForm(target: FillFormAction['target']): void {
+  pendingFillForms.delete(target);
 }
 
 export function subscribeWorkspaceAction(

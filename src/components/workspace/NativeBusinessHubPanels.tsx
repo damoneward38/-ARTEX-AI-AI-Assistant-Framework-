@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Briefcase,
   Building2,
@@ -22,6 +22,12 @@ import {
   Users,
 } from 'lucide-react';
 import {
+  clearPendingFillForm,
+  consumePendingFillForm,
+  subscribeWorkspaceAction,
+} from '../../lib/workspaceBridge';
+import type { WorkspaceAction } from '../../shared/plugins';
+import {
   BhChecklistResponse,
   BhCommunication,
   BhContact,
@@ -38,10 +44,12 @@ import {
   BhSchedulerJob,
   BusinessHubClient,
   BusinessHubDashboard,
+  BusinessHubLiveReadiness,
 } from '../../lib/businessHubClient';
 
 export interface NativeBusinessHubData {
   dashboard: BusinessHubDashboard | null;
+  readiness?: BusinessHubLiveReadiness | null;
   organizations: BhOrganization[];
   contacts: BhContact[];
   pipelines: BhPipeline[];
@@ -151,6 +159,98 @@ export const NativeBusinessHubPanel: React.FC<NativeHubProps> = ({
   const [jobName, setJobName] = useState('');
   const [jobHandler, setJobHandler] = useState('system.health-check');
   const [integrationToggleBusy, setIntegrationToggleBusy] = useState<string | null>(null);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncResult, setSyncResult] = useState<{
+    mode: string;
+    externalSync: string;
+    synced: number;
+    failed: number;
+  } | null>(null);
+  const [connProvider, setConnProvider] = useState<'gohighlevel' | 'twilio' | 'resend' | 'stripe'>('gohighlevel');
+  const [connLocationOrAccount, setConnLocationOrAccount] = useState('');
+  const [connSecretInput, setConnSecretInput] = useState('');
+  const [savingConn, setSavingConn] = useState(false);
+
+  const applyNativeFillForm = useCallback(
+    (action: Extract<WorkspaceAction, { type: 'fill_form' }>) => {
+      const f = action.fields || {};
+      if (action.target === 'bh_contact') {
+        clearPendingFillForm('bh_contact');
+        setSubTab('crm');
+        if (typeof f.firstName === 'string') setCFirst(f.firstName);
+        if (typeof f.lastName === 'string') setCLast(f.lastName);
+        if (typeof f.company === 'string') setCCompany(f.company);
+        if (typeof f.email === 'string') setCEmail(f.email);
+        if (typeof f.phone === 'string') setCPhone(f.phone);
+        if (typeof f.tags === 'string') setCTags(f.tags);
+        onNotice('AI pre-filled Native CRM contact form — review and click Add Native Contact.');
+      } else if (action.target === 'bh_deal') {
+        clearPendingFillForm('bh_deal');
+        setSubTab('crm');
+        const nameVal =
+          typeof f.dealName === 'string'
+            ? f.dealName
+            : typeof f.name === 'string'
+            ? f.name
+            : undefined;
+        if (nameVal !== undefined) setDealName(nameVal);
+        if (f.monetaryValue !== undefined) setDealValue(String(f.monetaryValue));
+        if (typeof f.contactId === 'string') setDealContactId(f.contactId);
+        if (typeof f.pipelineId === 'string') setDealPipelineId(f.pipelineId);
+        onNotice('AI pre-filled Native CRM deal form — review and click + Add Deal.');
+      } else if (action.target === 'bh_invoice') {
+        clearPendingFillForm('bh_invoice');
+        setSubTab('commerce');
+        if (typeof f.contactId === 'string') setInvContactId(f.contactId);
+        if (typeof f.description === 'string') setInvItemDesc(f.description);
+        if (f.quantity !== undefined) setInvItemQty(String(f.quantity));
+        if (f.unitPrice !== undefined) setInvItemPrice(String(f.unitPrice));
+        if (f.discount !== undefined) setInvDiscount(String(f.discount));
+        onNotice('AI pre-filled Native Invoice form — review and submit when ready.');
+      } else if (action.target === 'bh_connection') {
+        clearPendingFillForm('bh_connection');
+        setSubTab('comms');
+        if (
+          f.provider === 'gohighlevel' ||
+          f.provider === 'twilio' ||
+          f.provider === 'resend' ||
+          f.provider === 'stripe'
+        ) {
+          setConnProvider(f.provider);
+        }
+        const acct =
+          typeof f.accountConfig === 'string'
+            ? f.accountConfig
+            : typeof f.locationId === 'string'
+            ? f.locationId
+            : undefined;
+        if (acct !== undefined) setConnLocationOrAccount(acct);
+        onNotice('AI opened Connection Manager and pre-filled identifier — add secret on your screen if needed.');
+      }
+    },
+    [onNotice]
+  );
+
+  useEffect(() => {
+    const pending = consumePendingFillForm(['bh_contact', 'bh_deal', 'bh_invoice', 'bh_connection']);
+    if (pending) {
+      applyNativeFillForm(pending);
+    }
+
+    return subscribeWorkspaceAction((action) => {
+      if (action.type === 'navigate' && action.tab === 'business' && action.nativeSubTab) {
+        setSubTab(action.nativeSubTab);
+      } else if (
+        action.type === 'fill_form' &&
+        (action.target === 'bh_contact' ||
+          action.target === 'bh_deal' ||
+          action.target === 'bh_invoice' ||
+          action.target === 'bh_connection')
+      ) {
+        applyNativeFillForm(action);
+      }
+    });
+  }, [applyNativeFillForm]);
 
   const filteredContacts = useMemo(() => {
     const q = contactSearch.trim().toLowerCase();
@@ -488,15 +588,18 @@ export const NativeBusinessHubPanel: React.FC<NativeHubProps> = ({
   };
 
   const handleToggleOptionalIntegration = async (providerId: string) => {
-    if (!['ghl', 'stripe', 'twilio', 'resend'].includes(providerId)) return;
+    if (!['ghl', 'gohighlevel', 'stripe', 'twilio', 'resend'].includes(providerId)) return;
     setIntegrationToggleBusy(providerId);
     try {
       const current = await client.getIntegration(providerId);
       const nextEnabled = !(current.configuration?.enabled ?? false);
-      await client.saveIntegration(providerId as 'ghl' | 'stripe' | 'twilio' | 'resend', {
-        enabled: nextEnabled,
-        settings: current.configuration?.settings || {},
-      });
+      await client.saveIntegration(
+        providerId as 'ghl' | 'gohighlevel' | 'stripe' | 'twilio' | 'resend',
+        {
+          enabled: nextEnabled,
+          settings: current.configuration?.settings || {},
+        }
+      );
       onNotice(
         `Optional provider "${providerId}" ${nextEnabled ? 'enabled' : 'disabled'}. Native Business Hub remains active.`
       );
@@ -505,6 +608,66 @@ export const NativeBusinessHubPanel: React.FC<NativeHubProps> = ({
       onError((err as Error).message);
     } finally {
       setIntegrationToggleBusy(null);
+    }
+  };
+
+  const handleRunOptionalExternalSync = async () => {
+    setSyncBusy(true);
+    try {
+      const res = await client.syncExternalCRM();
+      setSyncResult({
+        mode: res.mode,
+        externalSync: res.externalSync,
+        synced: res.synced,
+        failed: res.failed,
+      });
+      onNotice(
+        res.mode === 'EXTERNAL_SYNCED'
+          ? `External CRM sync: ${res.synced} contact(s) synced (${res.externalSync}).`
+          : `Local GoHighLevel CRM synced cleanly: ${res.synced} local record(s) verified across contacts, pipelines & calendars (0 API keys required).`
+      );
+      await onRefresh();
+    } catch (err) {
+      onError((err as Error).message);
+    } finally {
+      setSyncBusy(false);
+    }
+  };
+
+  const handleSaveEncryptedConnection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!connLocationOrAccount.trim() && !connSecretInput.trim()) {
+      onError('Enter at least one configuration field to store encrypted on the server.');
+      return;
+    }
+    setSavingConn(true);
+    try {
+      const settings: Record<string, string> = {};
+      if (connProvider === 'gohighlevel') {
+        if (connLocationOrAccount.trim()) settings.locationId = connLocationOrAccount.trim();
+        if (connSecretInput.trim()) settings.pitToken = connSecretInput.trim();
+      } else if (connProvider === 'twilio') {
+        if (connLocationOrAccount.trim()) settings.accountConfiguration = connLocationOrAccount.trim();
+        if (connSecretInput.trim()) settings.authToken = connSecretInput.trim();
+      } else if (connProvider === 'resend') {
+        if (connLocationOrAccount.trim()) settings.senderConfiguration = connLocationOrAccount.trim();
+        if (connSecretInput.trim()) settings.apiKey = connSecretInput.trim();
+      } else if (connProvider === 'stripe') {
+        if (connLocationOrAccount.trim()) settings.merchantConfiguration = connLocationOrAccount.trim();
+        if (connSecretInput.trim()) settings.secretKey = connSecretInput.trim();
+      }
+
+      const saved = await client.saveConnection(connProvider, settings);
+      setConnLocationOrAccount('');
+      setConnSecretInput('');
+      onNotice(
+        `Saved encrypted server configuration for "${saved.provider}" (${saved.status}). Secrets never stored in browser.`
+      );
+      await onRefresh();
+    } catch (err) {
+      onError((err as Error).message);
+    } finally {
+      setSavingConn(false);
     }
   };
 
@@ -1632,38 +1795,156 @@ export const NativeBusinessHubPanel: React.FC<NativeHubProps> = ({
               </div>
             </div>
 
-            <div className="bg-[var(--surface)] border border-white/10 rounded-xl p-5 space-y-3">
-              <h3 className="text-sm font-semibold text-[#E0E0E0]">
-                Optional External Integrations Registry
-              </h3>
-              <p className="text-[11px] text-[#B39DDB]">
-                Native ARTEX Business Hub modules remain active regardless of whether external providers are connected.
-              </p>
-              <div className="space-y-2">
-                {data.integrations.map((integ) => (
-                  <div
-                    key={integ.id}
-                    className="flex items-center justify-between rounded border border-white/10 bg-[var(--bg)] px-3 py-2 text-xs"
-                  >
-                    <div>
-                      <span className="font-medium text-[#E0E0E0]">{integ.name}</span>
-                      <span className="ms-2 text-[10px] font-mono-tabular text-[#B39DDB]">
-                        {integ.required ? 'REQUIRED · ACTIVE' : 'OPTIONAL'}
+            <div className="bg-[var(--surface)] border border-white/10 rounded-xl p-5 space-y-4 min-w-0">
+              <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                <div className="min-w-0">
+                  <h3 className="text-sm font-semibold text-[#E0E0E0] break-words">
+                    Local-First Integration Registry (Zero API Keys Required)
+                  </h3>
+                  <p className="text-[11px] text-[#B39DDB]">
+                    Operating Mode:{' '}
+                    <span className="font-mono-tabular text-[#4ADE80]">
+                      {data.readiness?.operatingMode ?? 'LOCAL_FIRST'}
+                    </span>{' '}
+                    · Blocking Dependencies:{' '}
+                    <span className="font-mono-tabular text-[#4ADE80]">
+                      {data.readiness?.blockingIntegrations.length ?? 0}
+                    </span>{' '}
+                    · Restriction: <span className="font-mono-tabular text-[#4ADE80]">Paygate Only</span>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={syncBusy}
+                  onClick={() => void handleRunOptionalExternalSync()}
+                  className="px-3 py-1.5 rounded-lg border border-[#4ADE80]/40 bg-[#4ADE80]/10 text-xs font-medium text-[#4ADE80] hover:bg-[#4ADE80] hover:text-[#141417] disabled:opacity-50 cursor-pointer"
+                >
+                  {syncBusy ? 'Syncing...' : 'Sync Local GoHighLevel CRM'}
+                </button>
+              </div>
+
+              {syncResult && (
+                <div className="rounded-lg border border-[#4ADE80]/30 bg-[#4ADE80]/5 px-3 py-2 text-[11px] font-mono-tabular text-[#E0E0E0]">
+                  Sync Mode: <span className="text-[#4ADE80]">{syncResult.mode}</span> · Engine:{' '}
+                  <span className="text-[#4ADE80]">{syncResult.externalSync}</span> · Synced:{' '}
+                  {syncResult.synced} · Failed: {syncResult.failed} · Paygate Only: Active
+                </div>
+              )}
+
+              {data.readiness?.integrations && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {Object.entries(data.readiness.integrations).map(([key, item]) => (
+                    <div
+                      key={key}
+                      className="flex items-center justify-between gap-2 rounded border border-white/10 bg-[var(--bg)] px-3 py-2 text-xs min-w-0"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-medium text-[#E0E0E0] truncate">{item.name}</div>
+                        <div className="text-[10px] font-mono-tabular text-[#B39DDB]">
+                          {key}
+                          {item.nativeEngine ? ' · Local GoHighLevel Engine' : ''}
+                          {item.configuredKeys && item.configuredKeys.length > 0
+                            ? ' · External Linked'
+                            : ' · Keyless Local Mode'}
+                        </div>
+                      </div>
+                      <span
+                        className={`font-mono-tabular text-[10px] font-semibold shrink-0 ${
+                          item.status === 'ACTIVE'
+                            ? 'text-[#4ADE80]'
+                            : item.status === 'LOCAL_MODE'
+                            ? 'text-[#00B8D4]'
+                            : 'text-[#4ADE80]'
+                        }`}
+                      >
+                        {item.status}
                       </span>
                     </div>
-                    {!integ.required && (
-                      <button
-                        type="button"
-                        disabled={integrationToggleBusy === integ.id}
-                        onClick={() => void handleToggleOptionalIntegration(integ.id)}
-                        className="px-2.5 py-1 rounded border border-white/15 text-[11px] text-[#00B8D4] hover:border-[#00B8D4] cursor-pointer"
+                  ))}
+                </div>
+              )}
+
+              <details className="rounded-lg border border-white/10 bg-[var(--bg)] p-3.5">
+                <summary className="text-xs font-semibold text-[#B39DDB] cursor-pointer select-none">
+                  Advanced: Optional External Service Credentials (Not Required)
+                </summary>
+                <div className="mt-3 space-y-3">
+                  <form
+                    onSubmit={handleSaveEncryptedConnection}
+                    className="space-y-2.5"
+                  >
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <select
+                        value={connProvider}
+                        onChange={(e) =>
+                          setConnProvider(e.target.value as 'gohighlevel' | 'twilio' | 'resend' | 'stripe')
+                        }
+                        className="px-2.5 py-1.5 rounded bg-[var(--surface)] border border-white/15 text-xs text-[#E0E0E0]"
                       >
-                        Toggle Optional Flag
-                      </button>
-                    )}
+                        <option value="gohighlevel">GoHighLevel External Override</option>
+                        <option value="twilio">Twilio External Override</option>
+                        <option value="resend">Resend External Override</option>
+                        <option value="stripe">Stripe External Override</option>
+                      </select>
+                      <input
+                        type="text"
+                        value={connLocationOrAccount}
+                        onChange={(e) => setConnLocationOrAccount(e.target.value)}
+                        placeholder={
+                          connProvider === 'gohighlevel'
+                            ? 'Location ID (Optional)'
+                            : connProvider === 'twilio'
+                            ? 'Account SID (Optional)'
+                            : connProvider === 'resend'
+                            ? 'Sender Email (Optional)'
+                            : 'Merchant / Price ID (Optional)'
+                        }
+                        className="px-2.5 py-1.5 rounded bg-[var(--surface)] border border-white/15 text-xs text-[#E0E0E0]"
+                      />
+                      <input
+                        type="password"
+                        value={connSecretInput}
+                        onChange={(e) => setConnSecretInput(e.target.value)}
+                        placeholder="Optional Secret / Token"
+                        className="px-2.5 py-1.5 rounded bg-[var(--surface)] border border-white/15 text-xs text-[#E0E0E0]"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={savingConn}
+                      className="px-3 py-1.5 rounded bg-[var(--accent-2)] text-white text-xs font-medium hover:bg-[#00B8D4] hover:text-[#141417] disabled:opacity-50 cursor-pointer"
+                    >
+                      {savingConn ? 'Encrypting...' : 'Save Optional External Override'}
+                    </button>
+                  </form>
+
+                  <div className="space-y-1.5">
+                    {data.integrations.map((integ) => (
+                      <div
+                        key={integ.id}
+                        className="flex items-center justify-between rounded border border-white/10 bg-[var(--surface)] px-3 py-2 text-xs"
+                      >
+                        <div>
+                          <span className="font-medium text-[#E0E0E0]">{integ.name}</span>
+                          <span className="ms-2 text-[10px] font-mono-tabular text-[#4ADE80]">
+                            {integ.status.toUpperCase()}
+                          </span>
+                        </div>
+                        {!integ.required && (
+                          <button
+                            type="button"
+                            disabled={integrationToggleBusy === integ.id}
+                            onClick={() => void handleToggleOptionalIntegration(integ.id)}
+                            className="px-2.5 py-1 rounded border border-white/15 text-[11px] text-[#00B8D4] hover:border-[#00B8D4] cursor-pointer"
+                          >
+                            Toggle Flag
+                          </button>
+                        )}
+                      </div>
+                    ))}
                   </div>
-                ))}
-              </div>
+                </div>
+              </details>
             </div>
           </div>
         </div>

@@ -15,7 +15,9 @@ import { apiRequest } from './api';
 import {
   auth,
   db,
+  FIREBASE_CONSOLE_UPGRADE_URL,
   handleFirestoreError,
+  isQuotaExceededError,
   OperationType,
 } from './firebase';
 
@@ -89,6 +91,7 @@ export interface WorkspaceBackupDocument {
   mimeType: string;
   sizeBytes: number;
   textContent: string;
+  base64Data?: string;
   createdAt: string;
 }
 
@@ -177,6 +180,10 @@ const VALID_STATUSES = new Set(['queued', 'running', 'completed', 'failed']);
 const VALID_ROLES = new Set(['user', 'assistant', 'system']);
 
 const LOCAL_MIRROR_PREFIX = 'artex_workspace_mirror_v1:';
+const LOCAL_DELETED_PREFIX = 'artex_workspace_deleted_v1:';
+
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+const utf8Decoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8', { fatal: false }) : null;
 
 function emptyNativeHub(): NativeHubBackupBundle {
   return {
@@ -204,9 +211,15 @@ function safeId(raw: string): string {
   );
 }
 
-function clampStr(raw: unknown, maxLen: number, fallback = ''): string {
+function clampStr(raw: unknown, maxBytes: number, fallback = ''): string {
   const s = typeof raw === 'string' ? raw : raw == null ? fallback : String(raw);
-  return s.slice(0, maxLen);
+  if (maxBytes <= 0 || !s) return '';
+  if (!utf8Encoder || !utf8Decoder) {
+    return s.slice(0, maxBytes);
+  }
+  const encoded = utf8Encoder.encode(s);
+  if (encoded.byteLength <= maxBytes) return s;
+  return utf8Decoder.decode(encoded.subarray(0, maxBytes)).replace(/\uFFFD+$/g, '');
 }
 
 function clampMetadataMap(raw: unknown): Record<string, string | number | boolean> {
@@ -448,19 +461,101 @@ export function resetCloudSyncCache(uid?: string) {
   }
 }
 
+type MirrorDeleteCategory = 'conversations' | 'documents' | 'agents' | 'memories' | 'workflows' | 'tasks';
+
+interface LocalDeletedIdsMap {
+  conversations: string[];
+  documents: string[];
+  agents: string[];
+  memories: string[];
+  workflows: string[];
+  tasks: string[];
+}
+
+function loadLocalDeletedMap(userId: string): LocalDeletedIdsMap {
+  const empty: LocalDeletedIdsMap = {
+    conversations: [],
+    documents: [],
+    agents: [],
+    memories: [],
+    workflows: [],
+    tasks: [],
+  };
+  if (typeof window === 'undefined' || !userId) return empty;
+  try {
+    const raw = window.localStorage.getItem(`${LOCAL_DELETED_PREFIX}${userId}`);
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Partial<LocalDeletedIdsMap>;
+    return {
+      conversations: Array.isArray(parsed.conversations) ? parsed.conversations : [],
+      documents: Array.isArray(parsed.documents) ? parsed.documents : [],
+      agents: Array.isArray(parsed.agents) ? parsed.agents : [],
+      memories: Array.isArray(parsed.memories) ? parsed.memories : [],
+      workflows: Array.isArray(parsed.workflows) ? parsed.workflows : [],
+      tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
+    };
+  } catch {
+    return empty;
+  }
+}
+
+export function markLocalMirrorDeleted(
+  userId: string | null | undefined,
+  category: MirrorDeleteCategory,
+  id: string
+) {
+  if (typeof window === 'undefined' || !userId || !id) return;
+  try {
+    const deleted = loadLocalDeletedMap(userId);
+    const next = new Set(deleted[category]);
+    next.add(id);
+    deleted[category] = Array.from(next).slice(-300);
+    window.localStorage.setItem(`${LOCAL_DELETED_PREFIX}${userId}`, JSON.stringify(deleted));
+
+    const mirror = loadLocalBackupMirror(userId);
+    if (mirror) {
+      if (category === 'conversations') {
+        mirror.conversations = mirror.conversations.filter((c) => c.id !== id);
+      } else if (category === 'documents') {
+        mirror.documents = mirror.documents.filter((d) => d.id !== id);
+      } else if (category === 'agents') {
+        mirror.agents = mirror.agents.filter((a) => a.id !== id);
+      } else if (category === 'memories') {
+        mirror.memories = mirror.memories.filter((m) => m.id !== id);
+      } else if (category === 'workflows') {
+        mirror.workflows = mirror.workflows.filter((w) => w.id !== id);
+      } else if (category === 'tasks') {
+        mirror.tasks = mirror.tasks.filter((t) => t.id !== id);
+      }
+      saveLocalBackupMirror(userId, mirror);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export function saveLocalBackupMirror(userId: string, bundle: WorkspaceBackupBundle) {
   if (typeof window === 'undefined' || !userId) return;
   try {
     const trimmedDocs = bundle.documents.map((d) => ({
       ...d,
       textContent: clampStr(d.textContent, 80_000),
+      base64Data: d.base64Data && d.base64Data.length <= 120_000 ? d.base64Data : '',
     }));
     const compact: WorkspaceBackupBundle = {
       ...bundle,
       documents: trimmedDocs,
     };
-    const serialized = JSON.stringify(compact);
-    if (serialized.length < 3_500_000) {
+    let serialized = JSON.stringify(compact);
+    if (serialized.length >= 3_800_000) {
+      compact.documents = trimmedDocs.map((d) => ({
+        ...d,
+        textContent: clampStr(d.textContent, 20_000),
+        base64Data: '',
+      }));
+      serialized = JSON.stringify(compact);
+    }
+    if (serialized.length < 4_200_000) {
       window.localStorage.setItem(`${LOCAL_MIRROR_PREFIX}${userId}`, serialized);
     }
   } catch {
@@ -477,6 +572,138 @@ export function loadLocalBackupMirror(userId: string): WorkspaceBackupBundle | n
   } catch {
     return null;
   }
+}
+
+function buildMissingMirrorRestoreBundle(
+  current: WorkspaceBackupBundle,
+  mirror: WorkspaceBackupBundle,
+  deleted: LocalDeletedIdsMap
+): { bundle: WorkspaceBackupBundle; missingCount: number } {
+  const deletedConvs = new Set(deleted.conversations);
+  const deletedDocs = new Set(deleted.documents);
+  const deletedAgents = new Set(deleted.agents);
+  const deletedMemories = new Set(deleted.memories);
+  const deletedWorkflows = new Set(deleted.workflows);
+  const deletedTasks = new Set(deleted.tasks);
+
+  const curAgentIds = new Set(current.agents.map((a) => a.id));
+  const curMemIds = new Set(current.memories.map((m) => m.id));
+  const curWfIds = new Set(current.workflows.map((w) => w.id));
+  const curTaskIds = new Set(current.tasks.map((t) => t.id));
+  const curConvMap = new Map(current.conversations.map((c) => [c.id, c]));
+  const curDocIds = new Set(current.documents.map((d) => d.id));
+
+  const missingAgents = (mirror.agents || []).filter((a) => !curAgentIds.has(a.id) && !deletedAgents.has(a.id));
+  const missingMemories = (mirror.memories || []).filter((m) => !curMemIds.has(m.id) && !deletedMemories.has(m.id));
+  const missingWorkflows = (mirror.workflows || []).filter((w) => !curWfIds.has(w.id) && !deletedWorkflows.has(w.id));
+  const missingTasks = (mirror.tasks || []).filter((t) => !curTaskIds.has(t.id) && !deletedTasks.has(t.id));
+  const missingDocs = (mirror.documents || []).filter((d) => !curDocIds.has(d.id) && !deletedDocs.has(d.id));
+
+  const missingConvs: WorkspaceBackupConversation[] = [];
+  for (const mc of mirror.conversations || []) {
+    if (deletedConvs.has(mc.id)) continue;
+    const existingConv = curConvMap.get(mc.id);
+    if (!existingConv) {
+      missingConvs.push(mc);
+    } else {
+      const existingMsgIds = new Set((existingConv.messages || []).map((m) => m.id));
+      const missingMsgs = (mc.messages || []).filter((m) => !existingMsgIds.has(m.id));
+      if (missingMsgs.length > 0) {
+        missingConvs.push({ ...mc, messages: missingMsgs });
+      }
+    }
+  }
+
+  const filterMissingArr = (
+    mirrorArr: Array<Record<string, unknown>> | undefined,
+    curArr: Array<Record<string, unknown>> | undefined
+  ) => {
+    const curIds = new Set((curArr || []).map((item) => String(item.id || '')).filter(Boolean));
+    return (mirrorArr || []).filter((item) => {
+      const id = String(item.id || '');
+      return id && !curIds.has(id);
+    });
+  };
+
+  const missingEngagements = filterMissingArr(mirror.engagements, current.engagements);
+  const missingFindings = filterMissingArr(mirror.findings, current.findings);
+  const missingInvoices = filterMissingArr(mirror.invoices, current.invoices);
+  const missingSubscriptions = filterMissingArr(mirror.subscriptions, current.subscriptions);
+  const missingContracts = filterMissingArr(mirror.contracts, current.contracts);
+  const missingJobs = filterMissingArr(mirror.scheduledJobs, current.scheduledJobs);
+
+  const curNh = current.nativeHub || emptyNativeHub();
+  const mirNh = mirror.nativeHub || emptyNativeHub();
+  const missingNativeHub: NativeHubBackupBundle = {
+    organizations: filterMissingArr(mirNh.organizations, curNh.organizations),
+    contacts: filterMissingArr(mirNh.contacts, curNh.contacts),
+    pipelines: filterMissingArr(mirNh.pipelines, curNh.pipelines),
+    deals: filterMissingArr(mirNh.deals, curNh.deals),
+    products: filterMissingArr(mirNh.products, curNh.products),
+    invoices: filterMissingArr(mirNh.invoices, curNh.invoices),
+    recurringPlans: filterMissingArr(mirNh.recurringPlans, curNh.recurringPlans),
+    contracts: filterMissingArr(mirNh.contracts, curNh.contracts),
+    engagements: filterMissingArr(mirNh.engagements, curNh.engagements),
+    findings: filterMissingArr(mirNh.findings, curNh.findings),
+    communications: filterMissingArr(mirNh.communications, curNh.communications),
+    schedulerJobs: filterMissingArr(mirNh.schedulerJobs, curNh.schedulerJobs),
+    integrationSettings: filterMissingArr(mirNh.integrationSettings, curNh.integrationSettings),
+  };
+
+  const missingNativeCount =
+    missingNativeHub.organizations.length +
+    missingNativeHub.contacts.length +
+    missingNativeHub.pipelines.length +
+    missingNativeHub.deals.length +
+    missingNativeHub.products.length +
+    missingNativeHub.invoices.length +
+    missingNativeHub.recurringPlans.length +
+    missingNativeHub.contracts.length +
+    missingNativeHub.engagements.length +
+    missingNativeHub.findings.length +
+    missingNativeHub.communications.length +
+    missingNativeHub.schedulerJobs.length +
+    missingNativeHub.integrationSettings.length;
+
+  const missingMsgCount = missingConvs.reduce((sum, c) => sum + (c.messages?.length || 0), 0);
+  const missingCount =
+    missingAgents.length +
+    missingMemories.length +
+    missingWorkflows.length +
+    missingTasks.length +
+    missingConvs.length +
+    missingMsgCount +
+    missingDocs.length +
+    missingEngagements.length +
+    missingFindings.length +
+    missingInvoices.length +
+    missingSubscriptions.length +
+    missingContracts.length +
+    missingJobs.length +
+    missingNativeCount;
+
+  return {
+    missingCount,
+    bundle: {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      organization: mirror.organization || current.organization,
+      agents: missingAgents,
+      memories: missingMemories,
+      workflows: missingWorkflows,
+      tasks: missingTasks,
+      conversations: missingConvs,
+      documents: missingDocs,
+      engagements: missingEngagements,
+      findings: missingFindings,
+      invoices: missingInvoices,
+      subscriptions: missingSubscriptions,
+      contracts: missingContracts,
+      scheduledJobs: missingJobs,
+      ...(mirror.revenueModel && !current.revenueModel ? { revenueModel: mirror.revenueModel } : {}),
+      nativeHub: missingNativeHub,
+    },
+  };
 }
 
 export async function exportServerWorkspace(token: string): Promise<WorkspaceBackupBundle> {
@@ -597,17 +824,17 @@ async function pullCloudWorkspaceBundle(
 
   const [agentDocs, memoryDocs, workflowDocs, taskDocs, convDocs, docDocs, bizDocs] =
     await Promise.all([
-      listOwned('agents', 100),
-      listOwned('memories', 100),
+      listOwned('agents', 200),
+      listOwned('memories', 200),
       listOwned('workflows', 100),
-      listOwned('tasks', 100),
-      listOwned('conversations', 100),
-      listOwned('documents', 100),
+      listOwned('tasks', 200),
+      listOwned('conversations', 200),
+      listOwned('documents', 200),
       listOwned('businessRecords', 400),
     ]);
 
   const conversations: WorkspaceBackupConversation[] = [];
-  for (const c of convDocs.slice(0, 60)) {
+  for (const c of convDocs) {
     const convId = safeId(String(c.id || ''));
     const msgPath = `users/${uid}/conversations/${convId}/messages`;
     let msgRows: Array<Record<string, unknown>> = [];
@@ -615,7 +842,7 @@ async function pullCloudWorkspaceBundle(
       const mq = query(
         collection(db, 'users', uid, 'conversations', convId, 'messages'),
         where('ownerUid', '==', uid),
-        limit(100)
+        limit(500)
       );
       const mSnap = await getDocs(mq);
       mSnap.docs.forEach((md) => {
@@ -790,6 +1017,7 @@ async function pullCloudWorkspaceBundle(
       mimeType: clampStr(d.mimeType, 120, 'text/plain'),
       sizeBytes: typeof d.sizeBytes === 'number' ? Math.max(0, Math.min(52428800, Math.round(d.sizeBytes))) : 0,
       textContent: clampStr(d.textContent, 250000),
+      base64Data: clampStr(d.base64Data, 450000),
       createdAt: clampStr(d.originalCreatedAt, 64, new Date().toISOString()),
     })),
     engagements,
@@ -803,6 +1031,36 @@ async function pullCloudWorkspaceBundle(
   };
 }
 
+function buildFirestoreErrorJson(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): string {
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  const errInfo = {
+    error: isQuotaExceededError(error)
+      ? `${rawMessage} (Daily free-tier quota resets at midnight Pacific; upgrade here: ${FIREBASE_CONSOLE_UPGRADE_URL})`
+      : rawMessage,
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  const serialized = JSON.stringify(errInfo);
+  console.error('Firestore Error: ', serialized);
+  return serialized;
+}
+
 async function pushWorkspaceToCloud(
   uid: string,
   email: string,
@@ -811,6 +1069,17 @@ async function pushWorkspaceToCloud(
   syncDeletions: boolean
 ) {
   const syncTimestamp = new Date().toISOString();
+  let firstErrorJson: string | null = null;
+  const recordItemError = (error: unknown, op: OperationType, path: string) => {
+    const serialized = buildFirestoreErrorJson(error, op, path);
+    if (isQuotaExceededError(error)) {
+      throw new Error(serialized);
+    }
+    if (!firstErrorJson) {
+      firstErrorJson = serialized;
+    }
+  };
+
   await ensureUserProfileDoc(uid, email, bundle.organization, syncTimestamp, state);
 
   // 1. Agents
@@ -835,7 +1104,9 @@ async function pushWorkspaceToCloud(
 
     try {
       const ref = doc(db, 'users', uid, 'agents', id);
-      if (state.existingPaths.has(path)) {
+      const exists = state.existingPaths.has(path) || (await getDoc(ref)).exists();
+      if (exists) {
+        state.existingPaths.add(path);
         await updateDoc(ref, { ...mutable, updatedAt: serverTimestamp() });
       } else {
         await setDoc(ref, {
@@ -887,7 +1158,9 @@ async function pushWorkspaceToCloud(
 
     try {
       const ref = doc(db, 'users', uid, 'memories', id);
-      if (state.existingPaths.has(path)) {
+      const exists = state.existingPaths.has(path) || (await getDoc(ref)).exists();
+      if (exists) {
+        state.existingPaths.add(path);
         await updateDoc(ref, { ...mutable, updatedAt: serverTimestamp() });
       } else {
         await setDoc(ref, {
@@ -944,7 +1217,9 @@ async function pushWorkspaceToCloud(
 
     try {
       const ref = doc(db, 'users', uid, 'workflows', id);
-      if (state.existingPaths.has(path)) {
+      const exists = state.existingPaths.has(path) || (await getDoc(ref)).exists();
+      if (exists) {
+        state.existingPaths.add(path);
         await updateDoc(ref, { ...mutable, updatedAt: serverTimestamp() });
       } else {
         await setDoc(ref, {
@@ -1006,7 +1281,21 @@ async function pushWorkspaceToCloud(
 
     try {
       const ref = doc(db, 'users', uid, 'tasks', id);
-      if (state.existingPaths.has(path)) {
+      let exists = state.existingPaths.has(path);
+      if (!exists) {
+        const snap = await getDoc(ref);
+        if (snap.exists()) {
+          exists = true;
+          state.existingPaths.add(path);
+          const remoteSt = String(snap.data()?.status || '');
+          if (remoteSt) state.remoteTaskStatus.set(id, remoteSt);
+        }
+      }
+      if (exists) {
+        const latestRemote = state.remoteTaskStatus.get(id);
+        if ((latestRemote === 'completed' || latestRemote === 'failed') && !isAdminUser) {
+          continue;
+        }
         await updateDoc(ref, {
           status,
           result: clampStr(t.result, 50000),
@@ -1055,7 +1344,7 @@ async function pushWorkspaceToCloud(
 
   // 5. Conversations + Messages
   const currentConvIds = new Set<string>();
-  for (const conv of bundle.conversations.slice(0, 60)) {
+  for (const conv of bundle.conversations.slice(0, 200)) {
     const convId = safeId(conv.id);
     currentConvIds.add(convId);
     const convPath = `users/${uid}/conversations/${convId}`;
@@ -1063,11 +1352,14 @@ async function pushWorkspaceToCloud(
       title: clampStr(conv.title, 200, 'Conversation') || 'Conversation',
     };
     const convHash = stableHash(convMutable);
+    let convReady = state.existingPaths.has(convPath);
 
-    if (!state.existingPaths.has(convPath) || state.hashes.get(convPath) !== convHash) {
+    if (!convReady || state.hashes.get(convPath) !== convHash) {
       try {
         const convRef = doc(db, 'users', uid, 'conversations', convId);
-        if (state.existingPaths.has(convPath)) {
+        const convExists = convReady || (await getDoc(convRef)).exists();
+        if (convExists) {
+          state.existingPaths.add(convPath);
           await updateDoc(convRef, { ...convMutable, updatedAt: serverTimestamp() });
         } else {
           await setDoc(convRef, {
@@ -1081,12 +1373,15 @@ async function pushWorkspaceToCloud(
           state.existingPaths.add(convPath);
         }
         state.hashes.set(convPath, convHash);
+        convReady = true;
       } catch (error) {
-        handleFirestoreError(error, OperationType.WRITE, convPath);
+        recordItemError(error, OperationType.WRITE, convPath);
       }
     }
 
-    for (const msg of conv.messages.slice(-100)) {
+    if (!convReady) continue;
+
+    for (const msg of conv.messages.slice(-200)) {
       const msgId = safeId(msg.id);
       const content = clampStr(msg.content, 50000);
       if (!content.trim()) continue;
@@ -1094,7 +1389,13 @@ async function pushWorkspaceToCloud(
       if (state.existingPaths.has(msgPath)) continue;
 
       try {
-        await setDoc(doc(db, 'users', uid, 'conversations', convId, 'messages', msgId), {
+        const msgRef = doc(db, 'users', uid, 'conversations', convId, 'messages', msgId);
+        const existingMsg = await getDoc(msgRef);
+        if (existingMsg.exists()) {
+          state.existingPaths.add(msgPath);
+          continue;
+        }
+        await setDoc(msgRef, {
           ownerUid: uid,
           id: msgId,
           conversationId: convId,
@@ -1108,7 +1409,7 @@ async function pushWorkspaceToCloud(
         });
         state.existingPaths.add(msgPath);
       } catch (error) {
-        handleFirestoreError(error, OperationType.CREATE, msgPath);
+        recordItemError(error, OperationType.CREATE, msgPath);
       }
     }
   }
@@ -1121,7 +1422,7 @@ async function pushWorkspaceToCloud(
           state.existingPaths.delete(delPath);
           state.hashes.delete(delPath);
         } catch (error) {
-          handleFirestoreError(error, OperationType.DELETE, delPath);
+          recordItemError(error, OperationType.DELETE, delPath);
         }
       }
     }
@@ -1130,7 +1431,7 @@ async function pushWorkspaceToCloud(
 
   // 6. Documents
   const currentDocIds = new Set<string>();
-  for (const d of bundle.documents.slice(0, 100)) {
+  for (const d of bundle.documents.slice(0, 200)) {
     const id = safeId(d.id);
     currentDocIds.add(id);
     const path = `users/${uid}/documents/${id}`;
@@ -1140,13 +1441,16 @@ async function pushWorkspaceToCloud(
       mimeType: clampStr(d.mimeType, 120, 'text/plain') || 'text/plain',
       sizeBytes: Math.max(0, Math.min(52428800, Math.round(Number(d.sizeBytes) || 0))),
       textContent: clampStr(d.textContent, 250000),
+      base64Data: clampStr(d.base64Data || '', 450000),
     };
     const hash = stableHash(mutable);
     if (state.existingPaths.has(path) && state.hashes.get(path) === hash) continue;
 
     try {
       const ref = doc(db, 'users', uid, 'documents', id);
-      if (state.existingPaths.has(path)) {
+      const exists = state.existingPaths.has(path) || (await getDoc(ref)).exists();
+      if (exists) {
+        state.existingPaths.add(path);
         await updateDoc(ref, { ...mutable, updatedAt: serverTimestamp() });
       } else {
         await setDoc(ref, {
@@ -1161,7 +1465,7 @@ async function pushWorkspaceToCloud(
       }
       state.hashes.set(path, hash);
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
+      recordItemError(error, OperationType.WRITE, path);
     }
   }
   if (syncDeletions) {
@@ -1173,7 +1477,7 @@ async function pushWorkspaceToCloud(
           state.existingPaths.delete(delPath);
           state.hashes.delete(delPath);
         } catch (error) {
-          handleFirestoreError(error, OperationType.DELETE, delPath);
+          recordItemError(error, OperationType.DELETE, delPath);
         }
       }
     }
@@ -1197,7 +1501,9 @@ async function pushWorkspaceToCloud(
 
     try {
       const ref = doc(db, 'users', uid, 'businessRecords', item.docId);
-      if (state.existingPaths.has(path)) {
+      const exists = state.existingPaths.has(path) || (await getDoc(ref)).exists();
+      if (exists) {
+        state.existingPaths.add(path);
         await updateDoc(ref, { ...mutable, updatedAt: serverTimestamp() });
       } else {
         await setDoc(ref, {
@@ -1213,7 +1519,7 @@ async function pushWorkspaceToCloud(
       }
       state.hashes.set(path, hash);
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
+      recordItemError(error, OperationType.WRITE, path);
     }
   }
   if (syncDeletions) {
@@ -1225,12 +1531,16 @@ async function pushWorkspaceToCloud(
           state.existingPaths.delete(delPath);
           state.hashes.delete(delPath);
         } catch (error) {
-          handleFirestoreError(error, OperationType.DELETE, delPath);
+          recordItemError(error, OperationType.DELETE, delPath);
         }
       }
     }
   }
   state.knownIds.businessRecords = currentBizIds;
+
+  if (firstErrorJson) {
+    throw new Error(firstErrorJson);
+  }
 }
 
 export async function recordCloudBackupSnapshot(label = 'manual-sync') {
@@ -1282,14 +1592,48 @@ export async function hydrateAndSyncWorkspace(options: {
   };
   cloudActive: boolean;
 }> {
-  const localBundle = await exportServerWorkspace(options.token);
-  saveLocalBackupMirror(options.userId, localBundle);
+  let localBundle = await exportServerWorkspace(options.token);
+  let restoredCount = 0;
+
+  // Recover any records stored in the browser mirror before overwriting it (survives container rebuilds even without Google sign-in)
+  const existingMirror = loadLocalBackupMirror(options.userId);
+  if (existingMirror) {
+    const deletedMap = loadLocalDeletedMap(options.userId);
+    const { bundle: missingMirrorBundle, missingCount } = buildMissingMirrorRestoreBundle(
+      localBundle,
+      existingMirror,
+      deletedMap
+    );
+    if (missingCount > 0) {
+      const mirrorRestore = await restoreServerWorkspace(options.token, missingMirrorBundle);
+      const mirrorRestoredTotal =
+        mirrorRestore.restored.agents +
+        mirrorRestore.restored.memories +
+        mirrorRestore.restored.workflows +
+        mirrorRestore.restored.tasks +
+        mirrorRestore.restored.conversations +
+        mirrorRestore.restored.messages +
+        mirrorRestore.restored.documents +
+        (mirrorRestore.restored.engagements || 0) +
+        (mirrorRestore.restored.findings || 0) +
+        (mirrorRestore.restored.invoices || 0) +
+        (mirrorRestore.restored.subscriptions || 0) +
+        (mirrorRestore.restored.contracts || 0) +
+        (mirrorRestore.restored.scheduledJobs || 0) +
+        (mirrorRestore.restored.nativeHubRecords || 0);
+      if (mirrorRestoredTotal > 0) {
+        restoredCount += mirrorRestoredTotal;
+        localBundle = await exportServerWorkspace(options.token);
+      }
+    }
+  }
 
   const fbUser = auth.currentUser;
   if (!fbUser || !fbUser.emailVerified) {
+    saveLocalBackupMirror(options.userId, localBundle);
     return {
       syncedAt: new Date().toISOString(),
-      restoredCount: 0,
+      restoredCount,
       counts: {
         agents: localBundle.agents.length,
         memories: localBundle.memories.length,
@@ -1304,13 +1648,12 @@ export async function hydrateAndSyncWorkspace(options: {
   }
 
   const state = getUidState(fbUser.uid);
-  let restoredCount = 0;
 
   if (!state.hydrated || options.forceCloudPull) {
     const cloudBundle = await pullCloudWorkspaceBundle(fbUser.uid, state);
     if (cloudBundle) {
       const res = await restoreServerWorkspace(options.token, cloudBundle);
-      restoredCount =
+      const cloudRestored =
         res.restored.agents +
         res.restored.memories +
         res.restored.workflows +
@@ -1325,6 +1668,7 @@ export async function hydrateAndSyncWorkspace(options: {
         (res.restored.contracts || 0) +
         (res.restored.scheduledJobs || 0) +
         (res.restored.nativeHubRecords || 0);
+      restoredCount += cloudRestored;
     }
     const mergedBundle = restoredCount > 0 ? await exportServerWorkspace(options.token) : localBundle;
     saveLocalBackupMirror(options.userId, mergedBundle);
@@ -1352,6 +1696,7 @@ export async function hydrateAndSyncWorkspace(options: {
     };
   }
 
+  saveLocalBackupMirror(options.userId, localBundle);
   await pushWorkspaceToCloud(
     fbUser.uid,
     fbUser.email || '',
@@ -1362,7 +1707,7 @@ export async function hydrateAndSyncWorkspace(options: {
 
   return {
     syncedAt: new Date().toISOString(),
-    restoredCount: 0,
+    restoredCount,
     counts: {
       agents: localBundle.agents.length,
       memories: localBundle.memories.length,

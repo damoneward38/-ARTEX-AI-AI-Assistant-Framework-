@@ -1,3 +1,23 @@
+import type {
+  BUSINESS_HUB_RULES,
+  BusinessConversation,
+  BusinessHubReadinessReport,
+  BusinessOpportunity,
+  ConnectionStatusSummary,
+  ExternalSyncResult,
+} from '../shared/businessHubNative';
+
+export interface BusinessHubLiveReadiness extends BusinessHubReadinessReport {
+  crmDashboard?: {
+    contacts: number;
+    opportunities: number;
+    conversations: number;
+    pipelines: number;
+    mode: 'LOCAL_FIRST';
+  };
+  rules: typeof BUSINESS_HUB_RULES;
+}
+
 export interface BusinessHubHealth {
   status: string;
   mode: 'native-local';
@@ -304,6 +324,10 @@ export class BusinessHubClient {
 
   health() {
     return this.request<BusinessHubHealth>('/health');
+  }
+
+  readiness() {
+    return this.request<BusinessHubLiveReadiness>('/readiness');
   }
 
   dashboard() {
@@ -622,22 +646,77 @@ export class BusinessHubClient {
     return this.request<{
       provider: string;
       nativeFeaturesRemainAvailable: boolean;
-      configuration: { provider: string; enabled: boolean; settings: Record<string, unknown>; updated_at: string } | null;
+      credentialsExposed?: boolean;
+      configuration: {
+        provider: string;
+        enabled: boolean;
+        settings: Record<string, unknown>;
+        keysPresent?: string[];
+        updated_at: string;
+      } | null;
     }>(`/integrations/${encodeURIComponent(provider)}`);
   }
 
   saveIntegration(
-    provider: 'ghl' | 'stripe' | 'twilio' | 'resend',
+    provider: 'ghl' | 'gohighlevel' | 'stripe' | 'twilio' | 'resend' | 'ollama' | 'gemini' | 'firestore',
     payload: { enabled: boolean; settings?: Record<string, unknown> }
   ) {
     return this.request<{
       provider: string;
       enabled: boolean;
       updated_at: string;
+      encryptedAtRest?: boolean;
       nativeFeaturesRemainAvailable: boolean;
     }>(`/integrations/${provider}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     });
+  }
+
+  getConnectionStatus(provider: string) {
+    return this.request<
+      ConnectionStatusSummary & {
+        startupBlocked: boolean;
+        nativeFeaturesRemainAvailable: boolean;
+      }
+    >(`/connections/${encodeURIComponent(provider)}/status`);
+  }
+
+  saveConnection(provider: string, settings: Record<string, string>) {
+    return this.request<
+      ConnectionStatusSummary & {
+        encryptedAtRest: boolean;
+        startupBlocked: boolean;
+        nativeFeaturesRemainAvailable: boolean;
+      }
+    >('/connections', {
+      method: 'POST',
+      body: JSON.stringify({ provider, settings }),
+    });
+  }
+
+  syncExternalCRM() {
+    return this.request<
+      ExternalSyncResult & {
+        dashboard: {
+          contacts: number;
+          opportunities: number;
+          conversations: number;
+          pipelines: number;
+          mode: 'LOCAL_FIRST';
+        };
+      }
+    >('/sync', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  opportunities() {
+    return this.request<BusinessOpportunity[]>('/opportunities');
+  }
+
+  conversations() {
+    return this.request<BusinessConversation[]>('/conversations');
   }
 }

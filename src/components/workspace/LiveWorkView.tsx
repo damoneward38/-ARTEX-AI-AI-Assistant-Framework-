@@ -4,8 +4,10 @@ import {
   Bot,
   CheckCircle2,
   Columns2,
+  Download,
   FileCode2,
   FileText,
+  FolderOpen,
   History,
   Layers,
   Loader2,
@@ -14,6 +16,7 @@ import {
   Mic,
   MicOff,
   Paperclip,
+  Plus,
   RotateCcw,
   Search,
   Send,
@@ -27,11 +30,13 @@ import {
 import { Locale, TranslationBundle } from '../../i18n/translations';
 import {
   apiRequest,
+  downloadDocumentFile,
   fetchPluginCatalog,
   streamPipelineRun,
   uploadDocumentFile,
   VoiceName,
 } from '../../lib/api';
+import { markLocalMirrorDeleted } from '../../lib/cloudSync';
 import {
   ARTEXLocalOllama,
   isLocalOllamaBridgeSelected,
@@ -98,6 +103,7 @@ interface PaneState {
   agentId: string;
   provider: 'gemini' | 'openai' | 'anthropic' | 'ollama';
   attachedDocs: UploadedDocumentMeta[];
+  conversationDocs: UploadedDocumentMeta[];
   messages: PaneMessage[];
   liveRunId: string | null;
   liveActivePlugins: PluginId[];
@@ -142,6 +148,7 @@ function createInitialPane(id: 'A' | 'B', saved?: Partial<PersistedPaneConfig>):
     agentId: saved?.agentId || '',
     provider: saved?.provider || 'gemini',
     attachedDocs: [],
+    conversationDocs: [],
     messages: [],
     liveRunId: null,
     liveActivePlugins: [],
@@ -208,10 +215,11 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
   });
   const [showPluginsDrawer, setShowPluginsDrawer] = useState(false);
   const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
-  const [historyTab, setHistoryTab] = useState<'chats' | 'runs'>('chats');
+  const [historyTab, setHistoryTab] = useState<'chats' | 'runs' | 'files'>('chats');
   const [showTemplatesDrawer, setShowTemplatesDrawer] = useState(false);
   const [savedConversations, setSavedConversations] = useState<SavedConversationRow[]>([]);
   const [savedPipelineRuns, setSavedPipelineRuns] = useState<SavedPipelineRunRow[]>([]);
+  const [savedDocuments, setSavedDocuments] = useState<UploadedDocumentMeta[]>([]);
   const [plugins, setPlugins] = useState<PluginDefinition[]>(Object.values(PLUGINS));
   const [pipelines, setPipelines] = useState<PipelineDefinition[]>(PIPELINES);
   const [agents, setAgents] = useState<AgentRecord[]>([]);
@@ -256,6 +264,12 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
     A: null,
     B: null,
   });
+  const pendingRestoreConvRef = useRef<{ A?: string; B?: string }>({
+    A: initialPaneACfg?.conversationId,
+    B: initialPaneBCfg?.conversationId,
+  });
+  const panesRef = useRef(panes);
+  panesRef.current = panes;
 
   useEffect(() => {
     saveUserDraft(userId, 'work_layout', { isSplit, activePaneId });
@@ -306,7 +320,11 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
     }));
   };
 
-  const loadConversationIntoPane = async (paneId: 'A' | 'B', conversationId: string) => {
+  const loadConversationIntoPane = async (
+    paneId: 'A' | 'B',
+    conversationId: string,
+    options: { silentNotFound?: boolean } = {}
+  ) => {
     try {
       const data = await apiRequest<{
         id: string;
@@ -316,6 +334,7 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
           content: string;
           created_at?: string;
         }>;
+        documents?: UploadedDocumentMeta[];
         pipelineRuns?: Array<{
           id: string;
           pipeline_id?: string;
@@ -324,6 +343,8 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
         }>;
       }>(`/conversations/${conversationId}`, token);
 
+      pendingRestoreConvRef.current[paneId] = undefined;
+
       const loadedMsgs: PaneMessage[] = Array.isArray(data?.messages)
         ? data.messages.map((m, idx) => ({
             id: m.id || `loaded-${idx}-${Date.now()}`,
@@ -331,6 +352,10 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
             content: m.content,
             createdAt: m.created_at || new Date().toISOString(),
           }))
+        : [];
+
+      const loadedDocs: UploadedDocumentMeta[] = Array.isArray(data?.documents)
+        ? data.documents
         : [];
 
       let latestStages: StageProgressState[] = [];
@@ -356,6 +381,7 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
       updatePane(paneId, (p) => ({
         ...p,
         conversationId,
+        conversationDocs: loadedDocs,
         messages: loadedMsgs,
         liveRunId: latestRun?.id || null,
         liveActivePlugins: latestPlugins,
@@ -363,6 +389,10 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
         error: null,
       }));
     } catch (err) {
+      if (options.silentNotFound) {
+        return;
+      }
+      pendingRestoreConvRef.current[paneId] = undefined;
       updatePane(paneId, (p) => ({
         ...p,
         conversationId: undefined,
@@ -373,12 +403,14 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
 
   const loadSavedConversations = async () => {
     try {
-      const [list, runs] = await Promise.all([
+      const [list, runs, docs] = await Promise.all([
         apiRequest<SavedConversationRow[]>('/conversations', token),
         apiRequest<SavedPipelineRunRow[]>('/pipelines/runs', token),
+        apiRequest<UploadedDocumentMeta[]>('/documents', token),
       ]);
       setSavedConversations(Array.isArray(list) ? list : []);
       setSavedPipelineRuns(Array.isArray(runs) ? runs : []);
+      setSavedDocuments(Array.isArray(docs) ? docs : []);
     } catch {
       // Ignore transient list errors
     }
@@ -388,7 +420,11 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
     e.stopPropagation();
     try {
       await apiRequest(`/conversations/${id}`, token, { method: 'DELETE' });
+      markLocalMirrorDeleted(userId, 'conversations', id);
       for (const pid of ['A', 'B'] as const) {
+        if (pendingRestoreConvRef.current[pid] === id) {
+          pendingRestoreConvRef.current[pid] = undefined;
+        }
         if (panes[pid].conversationId === id) {
           handleResetPane(pid);
         }
@@ -398,6 +434,40 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
     } catch (err) {
       updatePane(activePaneId, (p) => ({ ...p, error: (err as Error).message }));
     }
+  };
+
+  const handleDeleteSavedDoc = async (docId: string, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    try {
+      await apiRequest(`/documents/${docId}`, token, { method: 'DELETE' });
+      markLocalMirrorDeleted(userId, 'documents', docId);
+      setPanes((prev) => ({
+        A: {
+          ...prev.A,
+          attachedDocs: prev.A.attachedDocs.filter((d) => d.id !== docId),
+          conversationDocs: prev.A.conversationDocs.filter((d) => d.id !== docId),
+        },
+        B: {
+          ...prev.B,
+          attachedDocs: prev.B.attachedDocs.filter((d) => d.id !== docId),
+          conversationDocs: prev.B.conversationDocs.filter((d) => d.id !== docId),
+        },
+      }));
+      await loadSavedConversations();
+      notifyWorkspaceUpdated('conversations');
+    } catch (err) {
+      updatePane(activePaneId, (p) => ({ ...p, error: (err as Error).message }));
+    }
+  };
+
+  const handleAttachExistingDoc = (doc: UploadedDocumentMeta) => {
+    updatePane(activePaneId, (p) => {
+      if (p.attachedDocs.some((d) => d.id === doc.id)) return p;
+      return {
+        ...p,
+        attachedDocs: [...p.attachedDocs, doc].slice(0, 6),
+      };
+    });
   };
 
   const loadAgentsList = async () => {
@@ -423,10 +493,14 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
     void loadSavedConversations();
 
     if (initialPaneACfg?.conversationId) {
-      void loadConversationIntoPane('A', initialPaneACfg.conversationId);
+      void loadConversationIntoPane('A', initialPaneACfg.conversationId, {
+        silentNotFound: true,
+      });
     }
     if (initialPaneBCfg?.conversationId) {
-      void loadConversationIntoPane('B', initialPaneBCfg.conversationId);
+      void loadConversationIntoPane('B', initialPaneBCfg.conversationId, {
+        silentNotFound: true,
+      });
     }
   }, [token]);
 
@@ -440,6 +514,14 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
       }
       if (scope === 'conversations' || scope === 'all') {
         void loadSavedConversations();
+      }
+      if (scope === 'all') {
+        for (const pid of ['A', 'B'] as const) {
+          const pendingId = pendingRestoreConvRef.current[pid];
+          if (pendingId && panesRef.current[pid].messages.length === 0) {
+            void loadConversationIntoPane(pid, pendingId, { silentNotFound: true });
+          }
+        }
       }
     });
 
@@ -506,6 +588,7 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
         isUploading: false,
       }));
       if (uploaded.length > 0) {
+        void loadSavedConversations();
         notifyWorkspaceUpdated('conversations');
       }
     } catch (err) {
@@ -521,17 +604,15 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
     }
   };
 
-  const handleRemoveDoc = async (paneId: 'A' | 'B', docId: string) => {
+  const handleRemoveDoc = (paneId: 'A' | 'B', docId: string) => {
     updatePane(paneId, (p) => ({
       ...p,
       attachedDocs: p.attachedDocs.filter((d) => d.id !== docId),
     }));
-    apiRequest(`/documents/${docId}`, token, { method: 'DELETE' })
-      .then(() => notifyWorkspaceUpdated('conversations'))
-      .catch(() => {});
   };
 
   const handleResetPane = (paneId: 'A' | 'B') => {
+    pendingRestoreConvRef.current[paneId] = undefined;
     abortRefs.current[paneId]?.abort();
     abortRefs.current[paneId] = null;
     setPanes((prev) => ({
@@ -615,16 +696,26 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
     const controller = new AbortController();
     abortRefs.current[paneId] = controller;
 
-    updatePane(paneId, (p) => ({
-      ...p,
-      messages: [...p.messages, userMsg],
-      attachedDocs: [],
-      isRunning: true,
-      error: null,
-      liveStages: [],
-      liveActivePlugins: [],
-      liveRunId: null,
-    }));
+    pendingRestoreConvRef.current[paneId] = undefined;
+
+    updatePane(paneId, (p) => {
+      const existingIds = new Set(p.conversationDocs.map((d) => d.id));
+      const mergedDocs = [
+        ...docsSnapshot.filter((d) => !existingIds.has(d.id)),
+        ...p.conversationDocs,
+      ];
+      return {
+        ...p,
+        messages: [...p.messages, userMsg],
+        attachedDocs: [],
+        conversationDocs: mergedDocs,
+        isRunning: true,
+        error: null,
+        liveStages: [],
+        liveActivePlugins: [],
+        liveRunId: null,
+      };
+    });
 
     const handleEvent = (event: PipelineSSEEvent) => {
       if (event.type === 'pipeline:started') {
@@ -1082,6 +1173,52 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
             </div>
           ) : (
             <div className="max-w-4xl mx-auto space-y-6">
+              {pane.conversationDocs.length > 0 && (
+                <div className="rounded-lg border border-white/10 bg-[#232327]/70 px-3.5 py-2.5 flex flex-wrap items-center gap-2 text-xs">
+                  <span className="inline-flex items-center gap-1.5 text-[#B39DDB] font-medium">
+                    <FolderOpen className="w-3.5 h-3.5 text-[#00B8D4]" aria-hidden="true" />
+                    <span>Saved files ({pane.conversationDocs.length}):</span>
+                  </span>
+                  {pane.conversationDocs.map((doc) => (
+                    <span
+                      key={doc.id}
+                      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-white/10 bg-[#1A1A1D] text-[#E0E0E0] font-mono-tabular"
+                    >
+                      <span className="max-w-[160px] truncate">{doc.filename}</span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void downloadDocumentFile(doc.id, doc.filename, token);
+                        }}
+                        title={`Download ${doc.filename}`}
+                        aria-label={`Download ${doc.filename}`}
+                        className="text-[#00B8D4] hover:text-white cursor-pointer"
+                      >
+                        <Download className="w-3 h-3" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setActivePaneId(pane.id);
+                          updatePane(pane.id, (p) =>
+                            p.attachedDocs.some((d) => d.id === doc.id)
+                              ? p
+                              : { ...p, attachedDocs: [...p.attachedDocs, doc].slice(0, 6) }
+                          );
+                        }}
+                        title={`Attach ${doc.filename} to next message`}
+                        aria-label={`Attach ${doc.filename}`}
+                        className="text-[#B39DDB] hover:text-[#00B8D4] cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" aria-hidden="true" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
               {pane.messages.map((msg) => (
                 <article
                   key={msg.id}
@@ -1335,12 +1472,17 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
           <button
             type="button"
             onClick={() => {
-              setShowHistoryDrawer((v) => !v);
+              if (showHistoryDrawer && historyTab !== 'files') {
+                setHistoryTab('chats');
+              } else {
+                setHistoryTab('chats');
+                setShowHistoryDrawer((v) => !v);
+              }
               setShowPluginsDrawer(false);
               void loadSavedConversations();
             }}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg border text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-              showHistoryDrawer
+              showHistoryDrawer && historyTab !== 'files'
                 ? 'border-[#00B8D4] bg-[#00B8D4]/15 text-[#00B8D4]'
                 : 'border-white/15 bg-[#232327] text-[#E0E0E0] hover:border-[#00B8D4]'
             }`}
@@ -1349,6 +1491,28 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
             <span>
               {t.savedChatsBtn} ({savedConversations.length})
             </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (showHistoryDrawer && historyTab === 'files') {
+                setShowHistoryDrawer(false);
+              } else {
+                setHistoryTab('files');
+                setShowHistoryDrawer(true);
+              }
+              setShowPluginsDrawer(false);
+              void loadSavedConversations();
+            }}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg border text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              showHistoryDrawer && historyTab === 'files'
+                ? 'border-[#00B8D4] bg-[#00B8D4]/15 text-[#00B8D4]'
+                : 'border-white/15 bg-[#232327] text-[#E0E0E0] hover:border-[#00B8D4]'
+            }`}
+          >
+            <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Files ({savedDocuments.length})</span>
           </button>
 
           <button
@@ -1438,6 +1602,17 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
               >
                 {t.liveStagesHeading} ({savedPipelineRuns.length})
               </button>
+              <button
+                type="button"
+                onClick={() => setHistoryTab('files')}
+                className={`px-2.5 py-1 rounded border text-xs font-medium cursor-pointer transition-colors ${
+                  historyTab === 'files'
+                    ? 'border-[#00B8D4] bg-[#00B8D4]/15 text-[#00B8D4]'
+                    : 'border-white/10 text-[#B39DDB] hover:text-white'
+                }`}
+              >
+                Saved Files ({savedDocuments.length})
+              </button>
             </div>
             <button
               type="button"
@@ -1498,35 +1673,95 @@ export const LiveWorkView: React.FC<LiveWorkViewProps> = ({
                 })}
               </div>
             )
-          ) : savedPipelineRuns.length === 0 ? (
-            <p className="text-xs text-[#E0E0E0]/60 py-1">{t.noSavedChats}</p>
+          ) : historyTab === 'runs' ? (
+            savedPipelineRuns.length === 0 ? (
+              <p className="text-xs text-[#E0E0E0]/60 py-1">{t.noSavedChats}</p>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 max-h-56 overflow-y-auto">
+                {savedPipelineRuns.map((run) => (
+                  <button
+                    key={run.id}
+                    type="button"
+                    disabled={!run.conversation_id}
+                    onClick={() => {
+                      if (run.conversation_id) {
+                        void loadConversationIntoPane(activePaneId, run.conversation_id);
+                        setShowHistoryDrawer(false);
+                      }
+                    }}
+                    className="text-start p-2.5 rounded-lg border border-white/10 bg-[var(--bg)] text-[var(--text)]/85 hover:border-[var(--accent-1)]/50 disabled:opacity-50 transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono-tabular">
+                      <span className="text-[#00B8D4] truncate">{run.pipeline_id}</span>
+                      <span className={run.status === 'completed' ? 'text-[#4ADE80]' : 'text-[#F59E0B]'}>
+                        {run.status}
+                      </span>
+                    </div>
+                    <div className="text-xs font-medium truncate mt-1">{run.prompt}</div>
+                    <div className="text-[10px] font-mono-tabular text-[var(--accent-3)] mt-1">
+                      {new Date(run.started_at).toLocaleString()}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )
+          ) : savedDocuments.length === 0 ? (
+            <p className="text-xs text-[#E0E0E0]/60 py-1">
+              No saved files yet. Upload a document below and it will stay saved here across sessions.
+            </p>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 max-h-56 overflow-y-auto">
-              {savedPipelineRuns.map((run) => (
-                <button
-                  key={run.id}
-                  type="button"
-                  disabled={!run.conversation_id}
-                  onClick={() => {
-                    if (run.conversation_id) {
-                      void loadConversationIntoPane(activePaneId, run.conversation_id);
-                      setShowHistoryDrawer(false);
-                    }
-                  }}
-                  className="text-start p-2.5 rounded-lg border border-white/10 bg-[var(--bg)] text-[var(--text)]/85 hover:border-[var(--accent-1)]/50 disabled:opacity-50 transition-colors cursor-pointer"
-                >
-                  <div className="flex items-center justify-between gap-2 text-[11px] font-mono-tabular">
-                    <span className="text-[#00B8D4] truncate">{run.pipeline_id}</span>
-                    <span className={run.status === 'completed' ? 'text-[#4ADE80]' : 'text-[#F59E0B]'}>
-                      {run.status}
-                    </span>
+              {savedDocuments.map((doc) => {
+                const alreadyAttached = activePane.attachedDocs.some((d) => d.id === doc.id);
+                return (
+                  <div
+                    key={doc.id}
+                    className="flex flex-col justify-between gap-2 p-2.5 rounded-lg border border-white/10 bg-[var(--bg)] text-[var(--text)]/90"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold truncate">
+                        <FileText className="w-3.5 h-3.5 text-[#00B8D4] shrink-0" aria-hidden="true" />
+                        <span className="truncate">{doc.filename}</span>
+                      </div>
+                      <div className="flex items-center justify-between text-[10px] font-mono-tabular text-[var(--accent-3)] mt-1">
+                        <span>{formatBytes(doc.sizeBytes)}</span>
+                        <span>{new Date(doc.createdAt).toLocaleDateString()}</span>
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-white/10">
+                      <button
+                        type="button"
+                        onClick={() => handleAttachExistingDoc(doc)}
+                        disabled={alreadyAttached}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#00B8D4]/40 text-[11px] text-[#00B8D4] hover:bg-[#00B8D4]/15 disabled:opacity-50 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" aria-hidden="true" />
+                        <span>{alreadyAttached ? 'Attached' : 'Attach'}</span>
+                      </button>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => void downloadDocumentFile(doc.id, doc.filename, token)}
+                          title={`Download ${doc.filename}`}
+                          aria-label={`Download ${doc.filename}`}
+                          className="p-1 text-[var(--text)]/65 hover:text-[#00B8D4] cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => void handleDeleteSavedDoc(doc.id, e)}
+                          title={deleteLabel}
+                          aria-label={`Delete ${doc.filename}`}
+                          className="p-1 text-[var(--text)]/50 hover:text-[#FF80AB] cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
                   </div>
-                  <div className="text-xs font-medium truncate mt-1">{run.prompt}</div>
-                  <div className="text-[10px] font-mono-tabular text-[var(--accent-3)] mt-1">
-                    {new Date(run.started_at).toLocaleString()}
-                  </div>
-                </button>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

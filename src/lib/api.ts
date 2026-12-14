@@ -161,6 +161,33 @@ export async function uploadDocumentFile(
   });
 }
 
+export async function downloadDocumentFile(
+  docId: string,
+  filename: string,
+  token: string
+): Promise<void> {
+  const response = await fetch(`/api/v1/documents/${encodeURIComponent(docId)}/download`, {
+    method: 'GET',
+    credentials: 'include',
+    headers: {
+      'X-Requested-With': 'ARTEX-AI',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+  });
+  if (!response.ok) {
+    throw new Error(`Failed to download ${filename} (${response.status})`);
+  }
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename || 'document.txt';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export interface StreamPipelineInput {
   token: string;
   prompt: string;

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { AlertCircle, CheckCircle2, GitBranch, Play, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { TranslationBundle } from '../../i18n/translations';
 import { apiRequest } from '../../lib/api';
+import { markLocalMirrorDeleted } from '../../lib/cloudSync';
 import {
   loadUserDraft,
   notifyWorkspaceUpdated,
@@ -202,6 +203,7 @@ export const WorkflowsView: React.FC<WorkflowsViewProps> = ({
     setError(null);
     try {
       await apiRequest(`/workflows/${id}`, token, { method: 'DELETE' });
+      markLocalMirrorDeleted(userId, 'workflows', id);
       await loadData();
       notifyWorkspaceUpdated('workflows');
     } catch (err) {
